@@ -163,6 +163,14 @@ class MirrorListener:
     #: Optional demo execution engine. When absent the listener is exactly the
     #: paper mirror it was before: it produces intents and nothing else.
     executor: Any = None
+    #: Whether "Tp N hit" messages are classified as exit announcements. Off,
+    #: they are recorded as the ordinary recaps every deployed database
+    #: accepts; on, they carry the exit_announcement status, which requires
+    #: migration 0008 and is what the executor and the shadow observer act on.
+    copy_exits: bool = False
+    #: Optional shadow observer. It measures the call without placing an order,
+    #: and runs whether or not live execution is enabled.
+    shadow: Any = None
     #: Set while a catch-up batch is running, so per-message cursor moves are
     #: held in memory and the file is written once at the end. See
     #: :meth:`MirrorState.advance`.
@@ -198,7 +206,19 @@ class MirrorListener:
         result = process_once(
             envelope, ledger=self.ledger, instrument=self.instrument,
             risk=self.risk, quote=quote, quote_error=quote_error,
+            exit_announcements=self.copy_exits,
         )
+
+        # The shadow observer runs beside live execution, never instead of it.
+        # It records calls and the trader's announced exits on the event row,
+        # so the decision can be made from measured fills rather than archive
+        # labels. A shadow failure must not lose the message or stop trading.
+        if self.shadow is not None and not result.duplicate:
+            try:
+                self.shadow.observe(result, envelope)
+            except Exception as exc:  # pragma: no cover - defensive boundary
+                self.log(f"shadow observer failed for id={mid}: "
+                         f"{type(exc).__name__}: {exc}")
 
         # Execution happens only for a newly stored event. A redelivery is a
         # duplicate and has already been acted on; re-running it would be the

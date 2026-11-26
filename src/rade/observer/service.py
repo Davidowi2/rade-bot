@@ -754,35 +754,63 @@ def make_handler(service: MirrorService, *, log: Any = None):
                                       "detail": type(exc).__name__}
             self._send(code, payload)
 
+        def _content_length(self) -> int:
+            try:
+                return max(0, int(self.headers.get("Content-Length") or 0))
+            except ValueError:
+                return 0
+
+        def _discard_body(self, limit: int | None = None) -> None:
+            """Consume an unread request body before sending a short response.
+
+            Answering 401/405 while the client is still sending the body makes
+            Windows abort the connection with a reset before the response is
+            read. The body is still never *parsed* before authorisation; it is
+            only drained off the socket, up to a hard cap.
+            """
+            remaining = self._content_length() if limit is None else limit
+            while remaining > 0:
+                chunk = self.rfile.read(min(65536, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+
         def _reject_write(self) -> None:
+            self._discard_body()
+            self.close_connection = True
             self._send(405, {"error": "read-only service; no write endpoints"})
 
         def do_POST(self) -> None:  # noqa: N802
             """Pause and resume only. Everything else stays 405.
 
-            The body is read with a hard cap and parsed as JSON; a malformed
-            body is a 400 rather than an exception. Authorisation is the same
-            bearer token the read routes use, and it is checked before the
-            body is read at all.
+            The body is bounded and consumed before any response, so an early
+            refusal cannot reset the socket under the client. It is parsed as
+            JSON only after authorisation; a malformed body is a 400 rather
+            than an exception. Authorisation uses the same bearer token as the
+            read routes.
             """
             parsed = urlparse(self.path)
             path = parsed.path.rstrip("/") or "/"
-            if not self._authorised():
-                self._send(401, {"error": "unauthorised"})
-                return
-            if path not in {"/api/pause", "/api/resume"}:
-                self._reject_write()
-                return
 
-            length = 0
-            try:
-                length = int(self.headers.get("Content-Length") or 0)
-            except ValueError:
-                length = 0
+            length = self._content_length()
             if length > MAX_WRITE_BODY:
+                self._discard_body(MAX_WRITE_BODY)
+                self.close_connection = True
                 self._send(413, {"error": "body too large"})
                 return
             raw = self.rfile.read(length) if length > 0 else b""
+
+            if not self._authorised():
+                self.close_connection = True
+                self._send(401, {"error": "unauthorised"})
+                return
+            if path not in {"/api/pause", "/api/resume"}:
+                # The body has already been read above; do not call the
+                # draining variant, which would wait for bytes that are gone.
+                self.close_connection = True
+                self._send(405, {"error": "read-only service; no write endpoints"})
+                return
+
             body: dict = {}
             if raw:
                 try:
@@ -826,6 +854,8 @@ def start_listener_if_configured(ledger: Any, log: Any = print,
     """
     if not _truthy(os.getenv("MIRROR_RUN_LISTENER")):
         return ListenerHandle(expected=False)
+
+    from rade.observer.shadow import ShadowObserver, shadow_summary
 
     heartbeat = Path(os.getenv("MIRROR_HEARTBEAT", "data/mirror_listener.heartbeat.json"))
     handle = ListenerHandle(expected=True, heartbeat_path=heartbeat)
@@ -957,6 +987,21 @@ def start_listener_if_configured(ledger: Any, log: Any = print,
             log("sizing: risk fraction "
                 f"{_risk_fraction():.4%} of equity (fixed lot not configured)")
 
+        # Shadow measurement is independent of MIRROR_EXECUTE: it runs beside
+        # live copying so the decision to trust this source is made on real
+        # fills, not on the archive's already-won trades.
+        shadow = None
+        if _truthy(os.getenv("MIRROR_SHADOW", "1")):
+            shadow = ShadowObserver(
+                ledger, log=log,
+                tolerance_pips=float(os.getenv("MIRROR_ANNOUNCEMENT_TOLERANCE_PIPS", "2")))
+            week = shadow_summary(ledger, days=7)
+            capture = week.get("capture_ratio")
+            log(f"shadow observer: {week.get('resolved', 0)}/{week.get('calls', 0)} "
+                f"calls resolved; capture "
+                f"{f'{capture:.0%}' if capture is not None else 'n/a'}; verdict "
+                f"{week.get('decision', 'unreadable')}")
+
         listener = MirrorListener(
             channel=channel,
             ledger=ledger,
@@ -974,6 +1019,11 @@ def start_listener_if_configured(ledger: Any, log: Any = print,
             state=MirrorState(os.getenv("MIRROR_STATE", "data/mirror_state.json")),
             log=log,
             executor=executor,
+            shadow=shadow,
+            # Same switch as the executor: while it is off, "Tp N hit" messages
+            # are recorded as ordinary recaps. Turning it on also switches the
+            # exit_announcement status on, which requires migration 0008.
+            copy_exits=_truthy(os.getenv("MIRROR_COPY_EXITS", "0")),
         )
         handle.thread = start_listener_thread(
             client_factory=make_client,
@@ -1017,6 +1067,7 @@ def start_executor_if_configured(ledger: Any, log: Any = print) -> "ExecutorHand
         from rade.execution.engine import ExecutionEngine
         from rade.execution.gateway import tradelocker_gateway_from_env
         from rade.execution.guards import RiskLimits
+        from rade.execution.ladder import POLICY_HOLD_TO_FINAL
         from rade.observer.notify import notifier_from_env
 
         confirmed = _truthy(os.getenv("MIRROR_CONTRACT_UNITS_CONFIRMED"))
@@ -1089,6 +1140,14 @@ def start_executor_if_configured(ledger: Any, log: Any = print) -> "ExecutorHand
             # where an unconfigured size stops the executor from starting.
             fixed_lots=fixed_lots,
             max_trade_risk_usd=max_trade_risk_usd,
+            exit_policy=os.getenv("MIRROR_EXIT_POLICY", POLICY_HOLD_TO_FINAL),
+            # Phase 2: the trader's target-hit messages are management events.
+            # Fail-safe default: absence means OFF. The feature also needs
+            # migrations 0008/0009 applied; the deployment sets this
+            # explicitly while shadow mode validates the announcements.
+            copy_exits=_truthy(os.getenv("MIRROR_COPY_EXITS", "0")),
+            announcement_tolerance_pips=float(
+                os.getenv("MIRROR_ANNOUNCEMENT_TOLERANCE_PIPS", "2")),
         )
         log(f"pre-trade limits: {engine.limits.describe()}")
         if engine.limits.describe()["disabled"]:

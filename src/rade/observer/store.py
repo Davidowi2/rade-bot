@@ -277,6 +277,44 @@ class SupabaseLedger:
             counts[status] = counts.get(status, 0) + 1
         return counts
 
+    def save_shadow(self, event_key: str, payload: dict[str, Any]) -> None:
+        self.transport.request(
+            "PATCH", TABLE,
+            params={"event_key": f"eq.{event_key}"},
+            json_body={"shadow_json": payload},
+            prefer="return=minimal",
+        )
+
+    def get_shadow(self, event_key: str) -> dict[str, Any] | None:
+        _, body = self.transport.request(
+            "GET", TABLE,
+            params={"event_key": f"eq.{event_key}", "select": "shadow_json",
+                    "limit": "1"},
+        )
+        if isinstance(body, list) and body:
+            value = body[0].get("shadow_json")
+            return value if isinstance(value, dict) else None
+        return None
+
+    def shadow_rows(self, since: datetime, until: datetime) -> list[dict[str, Any]]:
+        _, body = self.transport.request(
+            "GET", TABLE,
+            params={"select": "event_key,message_id,posted_at,received_at,shadow_json",
+                    "shadow_json": "not.is.null",
+                    "and": (f"(received_at.gte.{since.isoformat()},"
+                            f"received_at.lte.{until.isoformat()})"),
+                    "order": "received_at.asc",
+                    "limit": "5000"},
+        )
+        out: list[dict[str, Any]] = []
+        for row in body or []:
+            out.append({"event_key": row.get("event_key"),
+                        "message_id": row.get("message_id"),
+                        "posted_at": row.get("posted_at"),
+                        "received_at": row.get("received_at"),
+                        "shadow": row.get("shadow_json") or {}})
+        return out
+
     def recent(self, *, limit: int = 50, statuses: list[str] | None = None) -> list[dict]:
         params: dict[str, Any] = {
             # raw_text is included because the review queue is read by a human:
@@ -500,6 +538,12 @@ class SupabaseLedger:
             "PATCH", TRADE_TABLE,
             params={"trade_id": f"eq.{row['trade_id']}"},
             json_body={
+                # An announced exit moves the trade onto the ladder geometry.
+                # Persisting the plan with the state is what makes that switch
+                # survive a restart instead of reverting to hold-to-final on
+                # the next management pass.
+                "targets_json": row.get("targets") or [],
+                "plan_json": row.get("plan") or {},
                 "state": row.get("state", "validated"),
                 "legs_done": int(row.get("legs_done", 0) or 0),
                 "broker_order_id": row.get("broker_order_id"),

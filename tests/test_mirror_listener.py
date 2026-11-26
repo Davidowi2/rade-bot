@@ -467,6 +467,13 @@ def test_the_cli_blocks_when_the_contract_size_is_not_confirmed(tmp_path, monkey
     if not (ROOT / "data" / "rade.db").exists():
         pytest.skip("the local research database is not present")
     module = _load_script("listener_script_cli_unconfirmed")
+    # A full-suite import can load .env on behalf of another module. The dry
+    # run must still use its throwaway SQLite file, not the deployed Supabase
+    # ledger, or the stored replay message looks like a duplicate.
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.delenv("SUPABASE_SERVICE_ROLE_KEY", raising=False)
+    monkeypatch.delenv("MIRROR_REQUIRE_DURABLE_STORE", raising=False)
+    monkeypatch.delenv("RENDER", raising=False)
     monkeypatch.setenv("MIRROR_SQLITE_PATH", str(tmp_path / "l.sqlite"))
     monkeypatch.setattr(sys, "argv", ["telegram_paper_listener.py", "--dry-run",
                                       "--message-id", "18048"])
@@ -483,6 +490,10 @@ def test_the_cli_sizes_only_when_the_contract_size_is_confirmed(tmp_path, monkey
     if not (ROOT / "data" / "rade.db").exists():
         pytest.skip("the local research database is not present")
     module = _load_script("listener_script_cli_confirmed")
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.delenv("SUPABASE_SERVICE_ROLE_KEY", raising=False)
+    monkeypatch.delenv("MIRROR_REQUIRE_DURABLE_STORE", raising=False)
+    monkeypatch.delenv("RENDER", raising=False)
     monkeypatch.setenv("MIRROR_SQLITE_PATH", str(tmp_path / "l.sqlite"))
     monkeypatch.setattr(sys, "argv", ["telegram_paper_listener.py", "--dry-run",
                                       "--message-id", "18048",

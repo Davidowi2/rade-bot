@@ -208,6 +208,27 @@ services:
       - key: MIRROR_FILL_TIMEOUT_S
         value: "300"
 
+      # The trader's target-hit messages are management events. OFF for now:
+      # the archive shows recaps posted at the same second as new signals, so
+      # announcement-driven closes wait until shadow mode proves the
+      # announcements are real-time. Enabling this also switches the
+      # exit_announcement status on, which requires Supabase migrations 0008
+      # AND 0009 to be applied first - without 0008 the listener cursor wedges
+      # on the first target-hit message. Rollout: apply both migrations, set
+      # MIRROR_COPY_EXITS=1 here (or in the dashboard), then restart.
+      - key: MIRROR_COPY_EXITS
+        value: "0"
+      - key: MIRROR_EXIT_POLICY
+        value: "hold_to_final"
+      - key: MIRROR_ANNOUNCEMENT_TOLERANCE_PIPS
+        value: "2"
+      # Shadow measurement runs beside live copying, never instead of it. It
+      # records fills and simulated outcomes on the event row for the weekly
+      # decision report. It never sends an order. Writes need migration 0009
+      # (shadow_json); until then failures are logged, not fatal.
+      - key: MIRROR_SHADOW
+        value: "1"
+
       # --- pre-trade risk controls ---
       # These gate NEW orders only. An open trade is always still managed,
       # because abandoning open risk is worse than the loss a breaker caps.

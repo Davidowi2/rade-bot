@@ -27,8 +27,10 @@ import json
 import math
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from typing import Any, Callable, Protocol
 
 from rade.execution.broker import (
@@ -50,8 +52,10 @@ from rade.execution.guards import (
 )
 from rade.execution.ladder import (
     ACTION_BROKER_TARGET,
+    ACTION_CLOSE,
     ACTION_STOP_MOVE,
     POLICY_HOLD_TO_FINAL,
+    POLICY_LADDER,
     STOP_NONE,
     ExitLeg,
     ExitPlan,
@@ -66,6 +70,8 @@ from rade.execution.sizing import (
     check_fixed_lot,
 )
 from rade.observer.mirror_pipeline import (
+    PIPS_PER_POINT,
+    STATUS_EXIT_ANNOUNCEMENT,
     STATUS_MANUAL_REVIEW,
     STATUS_PAPER_INTENT,
     MessageEnvelope,
@@ -100,6 +106,12 @@ ACTIVE_STATES = (STATE_VALIDATED, STATE_SUBMITTED, STATE_ACCEPTED, STATE_OPEN, S
 #: The conservative reading is the right one - a trade in review is one a human
 #: has to look at before anything else should start.
 POSITION_STATES = ACTIVE_STATES + (STATE_REVIEW,)
+
+#: A quote the pipeline already bought is reused for the pre-trade check while
+#: it is still younger than this. The pipeline refuses quotes older than its
+#: own (shorter) budget, so this is a ceiling on the hand-off, not a relaxation
+#: of freshness.
+PIPELINE_QUOTE_MAX_AGE_S = 3.0
 
 
 class _Unreadable:
@@ -352,7 +364,10 @@ class ExecutionEngine:
                  duplicate_window_s: float = 900.0,
                  exit_policy: str = POLICY_HOLD_TO_FINAL,
                  fixed_lots: float,
-                 max_trade_risk_usd: float):
+                 max_trade_risk_usd: float,
+                 max_target_waits: int = 6,
+                 copy_exits: bool = True,
+                 announcement_tolerance_pips: float = 2.0):
         self.broker = broker
         self.ledger = ledger
         self.notifier = notifier
@@ -393,6 +408,18 @@ class ExecutionEngine:
         self.fixed_lots = _require_size("fixed_lots", fixed_lots)
         self.max_trade_risk_usd = _require_size("max_trade_risk_usd",
                                                 max_trade_risk_usd)
+        #: How many management passes the broker's attached take profit is given
+        #: to close the final leg before the manager closes the position itself.
+        #: The broker normally fills it within a second or two; this is the
+        #: bound on waiting, not a target.
+        self.max_target_waits = max(1, int(max_target_waits))
+        #: Whether to act on the trader's target-hit announcements. The price
+        #: ladder remains the fallback when no announcement arrives.
+        self.copy_exits = bool(copy_exits)
+        #: The announced pip value is an exact fingerprint in the archive, but
+        #: the channel rounds. Two pips (0.2 of a point) absorbs rounding without
+        #: matching a different trade's target.
+        self.announcement_tolerance_pips = max(0.0, float(announcement_tolerance_pips))
         #: The startup read of what the guards depend on, once it has been made.
         self._preflight: dict | None = None
         #: Serialises order submission. The listener thread and the management
@@ -400,6 +427,15 @@ class ExecutionEngine:
         #: two concurrent submissions would each pass the "does the broker
         #: already have this order" check before either had placed one.
         self._submit_lock = threading.Lock()
+        #: The listener thread can act on a target-hit announcement while the
+        #: management thread is closing the same leg from the price ladder.
+        #: Both paths take this lock so one position cannot be closed twice.
+        self._management_lock = threading.RLock()
+        #: Orders this process has actually submitted. A restart starts empty,
+        #: which is when the broker's history is read once to rebuild it. After
+        #: that the duplicate-order check does not pay for a history call on
+        #: every signal.
+        self._known_orders: dict[str, Any] = {}
 
     def guard_state(self) -> dict:
         """What the pre-trade guards are enforcing, and the last verdict.
@@ -514,6 +550,63 @@ class ExecutionEngine:
         age = (datetime.now(timezone.utc) - created).total_seconds()
         return age > self.fill_timeout_s
 
+    @staticmethod
+    def _quote_from_result(result: PipelineResult | None):
+        """The quote the pipeline already paid for, if it is still usable.
+
+        Re-reading the broker here cost a second round-trip on every signal,
+        after the listener had already bought one for sizing. The quote is a
+        snapshot with its own timestamp, so age is checked rather than assumed.
+        """
+        intent = (result.order_intent or {}) if result is not None else {}
+        quote = intent.get("quote")
+        if not isinstance(quote, dict):
+            return None
+        try:
+            bid, ask = float(quote["bid"]), float(quote["ask"])
+            stamped = datetime.fromisoformat(str(quote["quoted_at"]))
+            stamped = as_utc(stamped)
+        except (KeyError, TypeError, ValueError):
+            return None
+        age = (datetime.now(timezone.utc) - stamped).total_seconds()
+        if age < -1.0 or age > PIPELINE_QUOTE_MAX_AGE_S:
+            return None
+        if not (math.isfinite(bid) and math.isfinite(ask)) or bid <= 0 or ask <= 0:
+            return None
+        return SimpleNamespace(bid=bid, ask=ask, quoted_at=stamped)
+
+    @staticmethod
+    def _equity_from_result(result: PipelineResult | None) -> float | None:
+        """The equity the pipeline already read for sizing, if it reported it."""
+        intent = (result.order_intent or {}) if result is not None else {}
+        if intent.get("equity_is_live") is not True:
+            return None
+        try:
+            value = float(intent["equity_at_sizing"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        return value if math.isfinite(value) and value > 0 else None
+
+    @staticmethod
+    def _channel_lag_ms(message: MessageEnvelope) -> float:
+        try:
+            lag = (as_utc(message.received_at) - as_utc(message.posted_at))
+            return max(0.0, lag.total_seconds() * 1000.0)
+        except (TypeError, ValueError, AttributeError):
+            return 0.0
+
+    def _entry_outcome(self, message: MessageEnvelope, started: float,
+                       outcome: dict) -> dict:
+        """Attach the two latency numbers that decide whether we are fast enough."""
+        outcome = dict(outcome)
+        outcome["channel_lag_ms"] = round(self._channel_lag_ms(message), 1)
+        outcome["order_latency_ms"] = round((time.monotonic() - started) * 1000.0, 1)
+        if outcome.get("executed"):
+            self.log(f"entry latency id={message.message_id}: "
+                     f"channel lag {outcome['channel_lag_ms']:.0f}ms, "
+                     f"order ack {outcome['order_latency_ms']:.0f}ms")
+        return outcome
+
     def _notify(self, trade_id: str, kind: str, text: str) -> None:
         """Send one lifecycle notification, recording the outcome."""
         if self.notifier is None:
@@ -557,6 +650,11 @@ class ExecutionEngine:
     # -- entry ------------------------------------------------------------
 
     def execute(self, result: PipelineResult, message: MessageEnvelope) -> dict:
+        """Act on a signal, measuring the time from receipt to the broker ack."""
+        started = time.monotonic()
+        return self._entry_outcome(message, started, self._execute(result, message))
+
+    def _execute(self, result: PipelineResult, message: MessageEnvelope) -> dict:
         """Act on a validated signal.
 
         Only a market call is ever sent. A LIMIT call is recorded as *not
@@ -564,6 +662,8 @@ class ExecutionEngine:
         """
         trade_id = trade_id_for(result.event_key)
 
+        if result.status == STATUS_EXIT_ANNOUNCEMENT:
+            return self.apply_exit_announcement(result, message)
         if result.status != STATUS_PAPER_INTENT:
             # Blocked, skipped, or sent to a human. Nothing is sent to the
             # broker and nothing is recorded as a trade.
@@ -641,7 +741,7 @@ class ExecutionEngine:
         # about the day, the account, or whether the market has moved since the
         # channel posted. Those are asked here, immediately before the order,
         # against an equity read at this moment rather than at startup.
-        blocked = self._pre_trade_check(trade, spec)
+        blocked = self._pre_trade_check(trade, spec, result=result)
         if blocked is not None:
             return blocked
 
@@ -721,19 +821,24 @@ class ExecutionEngine:
         return ""
 
     def _pre_trade_check(self, trade: ManagedTrade,
-                         spec: BrokerSpec | None = None) -> dict | None:
+                         spec: BrokerSpec | None = None, *,
+                         result: PipelineResult | None = None) -> dict | None:
         """Run the account-level guards. Returns an outcome when blocked.
 
         Every read here fails closed. An equity that cannot be read, a risk
-        state that cannot be persisted, or a pause switch that cannot be
-        fetched all mean "do not place this order", with the reason recorded
-        against the trade so the dashboard says why instead of going quiet.
+        state that cannot be read, or a pause switch that cannot be fetched all
+        mean "do not place this order". The risk-state *write* is deliberately
+        not here: the breaker must not add a round-trip before an order whose
+        whole purpose is to leave in under two seconds. It is committed once
+        the broker has accepted the order.
         """
-        try:
-            quote = self.broker.quote()
-        except Exception as exc:
-            return self._guard_blocked(
-                trade, f"the quote could not be read: {type(exc).__name__}: {exc}")
+        quote = self._quote_from_result(result)
+        if quote is None:
+            try:
+                quote = self.broker.quote()
+            except Exception as exc:
+                return self._guard_blocked(
+                    trade, f"the quote could not be read: {type(exc).__name__}: {exc}")
 
         # The price itself is checked before any guard that compares against
         # it. A crossed or non-positive book produces numbers that pass every
@@ -743,30 +848,48 @@ class ExecutionEngine:
         if unusable is not None:
             return self._guard_blocked(trade, unusable)
 
-        try:
-            equity = float(self.broker.equity())
-        except Exception as exc:
-            return self._guard_blocked(
-                trade, "the account equity could not be read, so no size can be "
-                       f"computed safely: {type(exc).__name__}: {exc}")
+        equity = self._equity_from_result(result)
+        if equity is None:
+            try:
+                equity = float(self.broker.equity())
+            except Exception as exc:
+                return self._guard_blocked(
+                    trade, "the account equity could not be read, so no size can be "
+                           f"computed safely: {type(exc).__name__}: {exc}")
+
+        # The pause switch and the breaker's stored state are independent
+        # reads. Doing them one after the other put two store round-trips in
+        # series on the hot path; there is no dependency between them.
+        risk_row: Any = None
+        control: dict | None = None
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            risk_future = pool.submit(self.ledger.risk_state)
+            control_future = pool.submit(self.ledger.control)
+            try:
+                risk_row = risk_future.result()
+            except Exception as exc:
+                return self._guard_blocked(
+                    trade, "the daily-loss state could not be read, so the "
+                           f"breaker cannot be evaluated: {type(exc).__name__}: {exc}")
+            try:
+                control = control_future.result()
+            except Exception as exc:
+                return self._guard_blocked(
+                    trade, "the pause switch could not be read, so execution is "
+                           f"treated as paused: {type(exc).__name__}: {exc}")
 
         try:
-            stored = RiskState.from_dict(self.ledger.risk_state())
+            stored = RiskState.from_dict(risk_row)
             state = stored or RiskState(day=utc_day(), day_start_equity=equity,
                                         peak_equity=equity)
             state = state.rolled(equity)
-            self.ledger.save_risk_state(**state.to_dict())
         except Exception as exc:
             return self._guard_blocked(
-                trade, "the daily-loss state could not be read or saved, so the "
+                trade, "the daily-loss state could not be rolled forward, so the "
                        f"breaker cannot be evaluated: {type(exc).__name__}: {exc}")
-
-        try:
-            control = self.ledger.control()
-        except Exception as exc:
-            return self._guard_blocked(
-                trade, "the pause switch could not be read, so execution is "
-                       f"treated as paused: {type(exc).__name__}: {exc}")
+        # Carry the rolled state to submit(); persisting it here would put a
+        # write on the critical path before the order.
+        setattr(trade, "_pending_risk_state", state.to_dict())
 
         paused: bool | None
         pause_reason = ""
@@ -852,6 +975,26 @@ class ExecutionEngine:
         self._notify(trade.trade_id, "blocked", f"[BLOCKED] {reason}")
         return {"executed": False, "trade_id": trade.trade_id, "reason": reason,
                 "state": STATE_BLOCKED, "guard": True}
+
+    def _commit_risk_state(self, trade: ManagedTrade) -> None:
+        """Persist the rolled breaker state after the broker has accepted.
+
+        A failed write is logged, not treated as a failed order: the position
+        already exists, and the next signal recomputes the state from equity.
+        """
+        pending = getattr(trade, "_pending_risk_state", None)
+        if not pending:
+            return
+        try:
+            self.ledger.save_risk_state(**pending)
+        except Exception as exc:
+            self.log(f"risk state could not be saved after order: "
+                     f"{type(exc).__name__}: {exc}")
+        finally:
+            try:
+                delattr(trade, "_pending_risk_state")
+            except AttributeError:
+                pass
 
     def _not_copied(self, result: PipelineResult, message: MessageEnvelope,
                     trade_id: str, reason: str) -> dict:
@@ -963,7 +1106,18 @@ class ExecutionEngine:
             self._transition(trade, "reconcile", "already_submitted",
                              f"order {existing.id} already exists at the broker")
             self._save(trade)
-            return self.reconcile_trade(trade)
+            reconciled = self.reconcile_trade(trade)
+            unreadable = (reconciled.get("unreadable")
+                          or (reconciled.get("stopped")
+                              and "could not be read" in str(reconciled.get("reason", ""))))
+            if unreadable:
+                # The broker's history is needed to say what happened to the
+                # order. Nothing is sent while that answer is unknown.
+                return {"error": True, "retry": True, "trade_id": trade.trade_id,
+                        "reason": "the broker's orders could not be read, so it is "
+                                  "unknown whether this trade already has an order; "
+                                  "nothing was sent"}
+            return reconciled
 
         trade.state = STATE_SUBMITTED
         self._transition(trade, "submit", STATE_SUBMITTED,
@@ -1000,6 +1154,13 @@ class ExecutionEngine:
 
         trade.broker_order_id = ack.order_id
         trade.state = STATE_ACCEPTED
+        # Remember the order in-process so the next submission does not pay
+        # for a broker history read. The cache starts empty after a restart,
+        # which is exactly when history is needed to rebuild it.
+        self._known_orders[trade.trade_id] = SimpleNamespace(id=ack.order_id)
+        # The order is real now; the breaker write that was held off the hot
+        # path can happen without delaying the broker ack.
+        self._commit_risk_state(trade)
         self._transition(trade, "accept", STATE_ACCEPTED,
                          f"the broker accepted order {ack.order_id}",
                          payload={"request": ack.request})
@@ -1012,13 +1173,282 @@ class ExecutionEngine:
         return {"executed": True, "trade_id": trade.trade_id, "order_id": ack.order_id,
                 "state": trade.state}
 
-    def _existing_order(self, trade_id: str):
+    # -- announced exits --------------------------------------------------
+
+    def apply_exit_announcement(self, result: PipelineResult,
+                                message: MessageEnvelope) -> dict:
+        """Copy a "Tp N hit, +X pip" announcement onto an open trade.
+
+        The free channel gives no symbol, side or message link with its exit
+        announcements. The pip value is the fingerprint: ten pips per point,
+        measured from the trader's published entry to the target he says has
+        hit. The archive matched 170 of 187 announcements that way, so an
+        ambiguous or unknown value is refused rather than guessed.
+        """
+        if not self.copy_exits:
+            return {"executed": False, "reason": "exit copying is disabled"}
+        signal = result.signal or {}
+        legs = [int(item) for item in (signal.get("legs") or [])]
+        pips = float(signal.get("pips") or 0.0)
+        if not legs or pips <= 0:
+            return {"executed": False,
+                    "reason": "the announcement has no target leg or pip fingerprint"}
+
+        with self._management_lock:
+            trade = self._match_announcement(legs, pips, message)
+            if trade is None:
+                return {"executed": False,
+                        "reason": "no open trade matched the announced pip fingerprint"}
+            position = self._position_for(trade.trade_id)
+            if position is POSITIONS_UNREADABLE:
+                return {"error": True, "trade_id": trade.trade_id,
+                        "reason": "the broker's positions could not be read"}
+            if position is None:
+                return {"executed": False, "trade_id": trade.trade_id,
+                        "reason": "the matched trade no longer has a live position"}
+            try:
+                quote = self.broker.quote()
+            except BrokerError as exc:
+                return {"error": True, "trade_id": trade.trade_id,
+                        "reason": f"the broker's quote could not be read: {exc}"}
+            unusable = quote_problem(quote)
+            if unusable is not None:
+                return {"error": True, "trade_id": trade.trade_id, "reason": unusable}
+
+            plan = self._announcement_plan(trade)
+            if plan is None:
+                return self._stop_management(
+                    trade,
+                    "the announced exit could not be matched to this trade's "
+                    "target ladder; automatic management stops for review")
+            trade.plan = plan
+            legs_done = self._legs_done_for_quantity(plan, float(position.qty))
+            if legs_done < 0:
+                return self._stop_management(
+                    trade,
+                    f"the position holds {position.qty:g} lots, which matches no "
+                    "step of the announced exit ladder; automatic management stops")
+            trade.legs_done = legs_done
+
+            last = max(legs)
+            if last > len(plan.legs):
+                return {"executed": False, "trade_id": trade.trade_id,
+                        "reason": f"the announcement names TP{last}, but this trade "
+                                  f"has only {len(plan.legs)} target(s)"}
+            self._transition(
+                trade, f"tp{last}", "announcement_matched",
+                f"the trader announced TP{last} at {pips:g} pips; this trade's "
+                f"TP{last} is {self._target_pips(trade, last):g} pips from his "
+                "published entry",
+                payload={"legs": legs, "announced_pips": pips,
+                         "message_id": message.message_id})
+            self._save(trade)
+
+            closed: list[str] = []
+            # Catch up on any earlier legs the channel announced while we were
+            # not watching. The final leg is the attached broker target and is
+            # never sent as a manager close.
+            while (trade.legs_done < last
+                   and plan.legs[trade.legs_done].action == ACTION_CLOSE):
+                leg = plan.legs[trade.legs_done]
+                outcome = self._close_announced_leg(
+                    trade, leg, position, quote, pips, message)
+                if not outcome.get("ok"):
+                    return outcome
+                closed.append(leg.label)
+                trade = outcome.get("trade") or trade
+                position = outcome.get("position") or position
+                if trade.management_stopped or position is None:
+                    break
+
+            # The final leg is closed by the broker's attached target. The
+            # announcement proves the price got there; it does not license a
+            # second market close racing the broker's own order.
+            if last == len(plan.legs) and plan.legs[-1].action == ACTION_BROKER_TARGET:
+                leg = plan.legs[-1]
+                self._transition(
+                    trade, leg.label, "target_reached",
+                    f"the trader announced TP{last} at {pips:g} pips; the broker's "
+                    "attached take profit closes the remainder")
+                self._save(trade)
+                self._notify(trade.trade_id, f"exit:{leg.label}",
+                             f"[EXIT COPIED] {trade.symbol} TP{last} was announced at "
+                             f"{pips:g} pips. The attached broker target closes the "
+                             "remainder; the manager sends no second close.")
+            self._save(trade)
+            return {"executed": True, "trade_id": trade.trade_id,
+                    "matched_pips": pips, "closed_legs": closed,
+                    "announced_leg": last}
+
+    def _parse_time(self, value: Any) -> datetime | None:
+        if value is None:
+            return None
+        if isinstance(value, datetime):
+            return as_utc(value)
+        try:
+            return as_utc(datetime.fromisoformat(str(value)))
+        except (TypeError, ValueError):
+            return None
+
+    def _ordered_targets(self, trade: ManagedTrade) -> list[float]:
+        ordered = sorted(float(item) for item in trade.targets)
+        return list(reversed(ordered)) if trade.side == "sell" else ordered
+
+    def _target_pips(self, trade: ManagedTrade, leg_number: int) -> float:
+        ordered = self._ordered_targets(trade)
+        if leg_number < 1 or leg_number > len(ordered):
+            return 0.0
+        return abs(ordered[leg_number - 1] - float(trade.entry)) * PIPS_PER_POINT
+
+    def _match_announcement(self, legs: list[int], pips: float,
+                            message: MessageEnvelope) -> ManagedTrade | None:
+        """Find the one open trade whose target distance equals the pip value."""
+        stamp = self._parse_time(message.posted_at) or self._parse_time(message.received_at)
+        if stamp is None:
+            stamp = datetime.now(timezone.utc)
+        candidates: list[tuple[float, float, ManagedTrade]] = []
+        for row in self.ledger.list_trades(states=ACTIVE_STATES):
+            trade = ManagedTrade.from_row(row)
+            if trade is None or trade.management_stopped:
+                continue
+            created = self._parse_time(trade.created_at)
+            # An announcement posted before this trade existed cannot belong to
+            # it; that is the usual false match when the channel re-posts an old
+            # result as a new message.
+            if created is not None and created > stamp + timedelta(seconds=30):
+                continue
+            age = max(0.0, (stamp - created).total_seconds()) if created else 1e12
+            expected = self._target_pips(trade, max(legs))
+            if expected <= 0:
+                continue
+            difference = abs(expected - pips)
+            if difference <= self.announcement_tolerance_pips:
+                candidates.append((difference, age, trade))
+        if not candidates:
+            return None
+        # Closest pip distance wins. On an exact tie the OLDEST open trade
+        # wins: the trader works his calls in order, so the first one whose
+        # target was due is the likeliest referent. The shadow observer uses
+        # the same rule - if the copier and the measurement ever attributed
+        # the same announcement to different trades, the weekly decision
+        # would be built on mismatched data.
+        candidates.sort(key=lambda item: (item[0], -item[1]))
+        if len(candidates) > 1:
+            self.log(f"announcement of {pips:g} pips matched {len(candidates)} open "
+                     "trades; using the closest target distance")
+        return candidates[0][2]
+
+    def _announcement_plan(self, trade: ManagedTrade) -> ExitPlan | None:
+        """Ladder geometry for an announced exit, from the trade's own targets.
+
+        The stored plan may be ``hold_to_final``, which has no closable first
+        leg. An announcement supplies the missing exit instruction, so the
+        trade is moved onto the earlier take-profit-in-thirds plan built from
+        exactly the same published geometry. No new policy is invented here.
+        """
+        try:
+            return build_exit_plan(
+                side=trade.side, entry=trade.entry, stop=trade.stop,
+                targets=list(trade.targets), size=trade.size,
+                lot_step=trade.plan.lot_step, min_lot=trade.plan.min_lot,
+                policy=POLICY_LADDER)
+        except (LadderError, ValueError, TypeError):
+            return None
+
+    def _legs_done_for_quantity(self, plan: ExitPlan, quantity: float) -> int:
+        """Map the broker's live quantity onto the announced ladder."""
+        if abs(quantity - plan.total_size) <= 1e-6:
+            return 0
+        for index, leg in enumerate(plan.legs):
+            if abs(quantity - leg.expected_remaining_after) <= 1e-6:
+                return index + 1
+        return -1
+
+    def _close_announced_leg(self, trade: ManagedTrade, leg: ExitLeg,
+                             position: BrokerPosition, quote, pips: float,
+                             message: MessageEnvelope) -> dict:
+        """Close one ladder step because the trader announced it."""
+        if leg.action != ACTION_CLOSE or leg.quantity <= 0:
+            return {"ok": False, "trade_id": trade.trade_id,
+                    "reason": f"the announced {leg.label} does not close a quantity"}
+
+        remaining = float(position.qty)
+        if remaining + 1e-9 < leg.quantity:
+            return self._stop_management(
+                trade,
+                f"the position holds {remaining:g} lots but the {leg.label} step "
+                f"expects to close {leg.quantity:g}; the ladder no longer matches "
+                "the broker")
+        if leg.quantity + 1e-9 < trade.plan.min_lot:
+            return self._stop_management(
+                trade,
+                f"closing {leg.quantity:g} lots at {leg.label} would be below the "
+                f"broker's minimum of {trade.plan.min_lot:g}")
+
+        try:
+            ok = self.broker.close_quantity(position_id=position.id, qty=leg.quantity)
+        except BrokerError as exc:
+            self._transition(trade, leg.label, "close_failed", str(exc))
+            self._save(trade)
+            return {"error": True, "trade_id": trade.trade_id, "detail": str(exc)}
+        if not ok:
+            self._transition(trade, leg.label, "close_failed",
+                             f"the broker refused to close {leg.quantity:g} lots")
+            self._save(trade)
+            return {"error": True, "trade_id": trade.trade_id}
+
+        after = self._position_for(trade.trade_id)
+        if after is POSITIONS_UNREADABLE:
+            self._transition(trade, leg.label, "close_unverified",
+                             "the positions could not be read after the announced close")
+            self._save(trade)
+            return {"error": True, "trade_id": trade.trade_id}
+        if after is not None and after.qty > remaining - leg.quantity + 1e-6:
+            self._transition(trade, leg.label, "close_unverified",
+                             f"the position still shows {after.qty:g} lots after "
+                             f"closing {leg.quantity:g}")
+            self._save(trade)
+            return {"error": True, "trade_id": trade.trade_id}
+
+        trade.legs_done = max(trade.legs_done, self._leg_index(trade, leg) + 1)
+        trade.state = STATE_PARTIAL if after is not None else STATE_CLOSED
+        self._transition(
+            trade, leg.label, "announcement_closed",
+            f"the trader announced {leg.label} at {pips:g} pips; closed "
+            f"{leg.quantity:g} lot(s). Message {message.message_id}.",
+            payload={"closed_qty": leg.quantity, "target": leg.target,
+                     "announced_pips": pips})
+        stop_result = self._apply_stop(trade, leg, after or position, quote, notify=False)
+        self._save(trade)
+        self._notify(
+            trade.trade_id, f"exit:{leg.label}",
+            f"[EXIT COPIED] The trader announced {leg.label.upper()} at {pips:g} pips. "
+            f"Closed {leg.quantity:g} lot(s) of {trade.symbol} at {leg.target:g}; "
+            f"the remaining position is {'OPEN' if after is not None else 'closed'} "
+            f"and the broker-side stop is at {trade.current_stop:g} "
+            f"({self._risk_text(trade, trade.current_stop)} at risk).")
+        if after is None:
+            finished = self._finish(trade, reason="the announced exit closed the position")
+            return {"ok": True, "trade": ManagedTrade.from_row(
+                self.ledger.get_trade(trade.trade_id)) or trade,
+                "position": None, "closed": finished.get("closed")}
+        return {"ok": True, "trade": trade, "position": after,
+                "stop": stop_result}
+
+    def _existing_order(self, trade_id: str, *, allow_cache: bool = True):
         """The broker's order for this trade, if it already has one.
 
         ``None`` is an answer: the broker was read and holds no order for this
         trade. ``ORDERS_UNREADABLE`` is not an answer, and no caller may treat
         it as one.
+
+        The in-process cache is for the submission hot path only. Fill
+        confirmation and reconciliation ask about a position that is no longer
+        there, where only the broker's history can say what filled it.
         """
+        known = self._known_orders.get(trade_id)
+        if allow_cache and known is not None:
+            return known
         try:
             orders = self.broker.orders(history=True)
         except BrokerError as exc:
@@ -1026,6 +1456,8 @@ class ExecutionEngine:
             return ORDERS_UNREADABLE
         for order in orders:
             if order.strategy_id == trade_id:
+                # Rebuilt after a restart, when the in-process cache is empty.
+                self._known_orders[trade_id] = order
                 return order
         return None
 
@@ -1098,7 +1530,7 @@ class ExecutionEngine:
             # An unreadable position list still leaves the order feed as
             # evidence: a filled order is a fill. It is not evidence of a
             # *close*, which is why nothing is finished here.
-            order = self._existing_order(trade.trade_id)
+            order = self._existing_order(trade.trade_id, allow_cache=False)
             if (order is not None and not isinstance(order, _Unreadable)
                     and order.is_filled and order.avg_price):
                 trade.fill_price = float(order.avg_price)
@@ -1257,7 +1689,15 @@ class ExecutionEngine:
                 "reason": "awaiting the fill confirmation"}
 
     def manage_trade(self, trade: ManagedTrade) -> dict:
-        """Advance one open trade by at most one ladder step."""
+        """Advance one open trade by at most one ladder step.
+
+        Serialised with the announcement path: both can close the same leg.
+        """
+        with self._management_lock:
+            return self._manage_trade(trade)
+
+    def _manage_trade(self, trade: ManagedTrade) -> dict:
+        """The management pass itself. Callers must hold ``_management_lock``."""
         if trade.management_stopped:
             return {"stopped": True, "trade_id": trade.trade_id}
 
@@ -1375,12 +1815,50 @@ class ExecutionEngine:
             self._notify(
                 trade.trade_id, f"target:{leg.label}",
                 f"[{leg.label.upper()} PASSED] {trade.symbol} reached {leg.target:g}. "
-                f"The position is held in full (no quantity closed) and the "
-                f"broker-side stop moved to {trade.current_stop:g}. "
-                f"Waiting for the final target {trade.plan.final_target:g}.")
+                f"The position is still OPEN and held in full (no quantity closed). "
+                f"The broker-side stop moved to {trade.current_stop:g}, so the risk "
+                f"on this trade is now {self._risk_text(trade, trade.current_stop)}. "
+                f"Still waiting for the final target {trade.plan.final_target:g}.")
             return {"stop_moved": True, "trade_id": trade.trade_id,
                     "leg": leg.label, "stop": trade.current_stop,
                     "closed_qty": 0.0, **outcome}
+
+        if leg.action == ACTION_BROKER_TARGET:
+            # The final target is closed by the broker's attached take profit.
+            #
+            # Sending our own close here races it: two exits for one position,
+            # and the loser of that race pays the spread. The manager waits for
+            # the broker, and only takes the exit itself if the target has
+            # plainly not filled after several passes.
+            levels = self._attached_levels(position)
+            if not levels.known:
+                return {"error": True, "trade_id": trade.trade_id,
+                        "reason": "the broker's open orders could not be read, so it "
+                                  "is unknown whether the final take profit is attached"}
+            if levels.take_profit is None:
+                # It is missing. Put it back rather than closing on our own.
+                outcome = self._ensure_final_target(trade, position)
+                if outcome.get("error") or outcome.get("target_unconfirmed"):
+                    return outcome
+                return {"waiting": True, "trade_id": trade.trade_id,
+                        "reason": "the final take profit was re-attached at the broker"}
+            waits = sum(1 for item in self.ledger.transitions(trade.trade_id)
+                        if item.get("stage") == leg.label
+                        and item.get("status") == "target_reached")
+            if waits < self.max_target_waits:
+                self._transition(
+                    trade, leg.label, "target_reached",
+                    f"the price reached the final target {leg.target:g}; the broker's "
+                    f"attached take profit closes the position, so nothing is sent")
+                self._save(trade)
+                return {"waiting": True, "trade_id": trade.trade_id,
+                        "reason": "the broker's take profit closes the final target"}
+            self._transition(
+                trade, leg.label, "target_takeover",
+                f"the price reached the final target {leg.target:g} but the broker's "
+                f"attached take profit did not fill after {waits} passes; the "
+                f"manager closes the position instead")
+            self._save(trade)
 
         # The target is reached. Before closing anything, the live position
         # must match what the plan expects.
@@ -1471,6 +1949,28 @@ class ExecutionEngine:
             return self._ensure_final_target(trade, position)
 
         old_stop = trade.current_stop
+        fill = float(trade.fill_price or position.avg_price or 0.0)
+
+        # A profit-locking stop must sit on the profit side of *our* fill.
+        #
+        # The trader's first target is on the profit side of *his* entry. We
+        # enter later than he does - the channel posts a call after the move
+        # has started - and when the market is already past that target, the
+        # target is behind us too. Moving the stop there then arms a LOSING
+        # stop a couple of points away, and the position is closed out at a
+        # loss while the trader sits on the same trade in profit. That is the
+        # single most expensive thing this engine used to do.
+        #
+        # The repair is breakeven: our own fill is the level where this trade
+        # stops being a loss. It is an existing stop kind and a strictly
+        # smaller loss than the stop we would otherwise arm, and it keeps the
+        # position managed to the final target.
+        if fill > 0:
+            losing = (new_stop <= fill) if trade.side == "buy" else (new_stop >= fill)
+            if losing:
+                return self._repair_losing_stop(trade, leg, position, quote,
+                                                old_stop, fill, new_stop)
+
         # The stop is triggered on the side that closes the position: the bid
         # for a long (a sell stop), the ask for a short (a buy stop). Comparing
         # a short's stop against the bid would accept a level the market has
@@ -1513,6 +2013,106 @@ class ExecutionEngine:
             self._notify(trade.trade_id, f"stop:{leg.label}",
                          f"[STOP MOVED] {leg.label.upper()} done: the broker-side stop "
                          f"moved to {new_stop:g} on position {position.id}.")
+        return self._ensure_final_target(trade, position)
+
+    def _risk_text(self, trade: ManagedTrade, stop: float | None) -> str:
+        """The dollars at risk on a trade at a given stop, for a message.
+
+        The operator has to be able to tell, from the message alone, whether
+        the trade is still a loss and by how much. A stop level on its own
+        does not say that: a level below the fill is a different thing from
+        the same level below the published entry.
+        """
+        level = stop if stop is not None else trade.stop
+        fill = float(trade.fill_price or trade.entry or 0.0)
+        if level is None or fill <= 0:
+            return "unknown"
+        try:
+            units = float(self.broker.spec().contract_units_per_lot or 0.0)
+        except Exception:
+            units = 0.0
+        if units <= 0:
+            return "unknown"
+        dollars = abs(float(level) - fill) * units * float(trade.size)
+        return f"${dollars:.2f}"
+
+    def _repair_losing_stop(self, trade: ManagedTrade, leg: ExitLeg,
+                            position: BrokerPosition, quote,
+                            old_stop: float | None, fill: float,
+                            refused_stop: float) -> dict:
+        """Replace a stop that would close the trade at a loss with breakeven.
+
+        The level the plan wants to move the stop to is behind our fill: the
+        entry was already past it when we arrived. Arming it would close the
+        trade at a loss within minutes, while the trader sits on the same call
+        in profit.
+
+        Breakeven - our own fill - is the level where this trade stops being a
+        loss, and it is an existing stop kind rather than a new policy. If even
+        breakeven cannot be armed (the price is already on the wrong side of
+        the fill), the stop that is attached stays where it is and the trade
+        keeps being managed to its final target.
+        """
+        reference = float(quote.ask) if trade.side == "sell" else float(quote.bid)
+        ok, reason = stop_move_is_risk_reducing(
+            side=trade.side, old_stop=old_stop, new_stop=fill, price=reference)
+        if not ok:
+            self._transition(
+                trade, leg.label, "stop_move_refused",
+                f"the {leg.label} stop to {refused_stop:g} was refused: it is behind "
+                f"our fill of {fill:g} and would have closed the trade at a loss. "
+                f"Breakeven is not armable either ({reason}). The stop stays at "
+                f"{old_stop:g} and the position is still managed to the final "
+                f"target {trade.plan.final_target:g}.")
+            self._save(trade)
+            self.log(f"trade {trade.trade_id}: the {leg.label} stop to {refused_stop:g} "
+                     f"was refused (behind our fill {fill:g}); the stop stays at {old_stop:g}")
+            return {"stop_refused": True, "trade_id": trade.trade_id,
+                    "leg": leg.label, "stop": old_stop, "reason": reason}
+
+        try:
+            applied = self.broker.modify_position(position_id=position.id,
+                                                   stop_loss=fill)
+        except BrokerError as exc:
+            return self._defer_stop(trade, leg, str(exc))
+        if not applied:
+            return self._defer_stop(trade, leg,
+                                    f"the broker refused the breakeven stop at {fill:g}")
+
+        # The broker may round the level to its tick, so the confirmation is
+        # made against one tick rather than to the last decimal place.
+        levels = self._attached_levels(position)
+        tick = 0.0
+        try:
+            tick = float(self.broker.spec().tick_size or 0.0)
+        except Exception:
+            tick = 0.0
+        tolerance = max(1e-6, tick)
+        if not levels.known or levels.stop is None or abs(levels.stop - fill) > tolerance:
+            return self._defer_stop(
+                trade, leg,
+                f"the breakeven stop at {fill:g} was not confirmed by the broker: "
+                f"it reports {levels.stop!r}")
+        applied_stop = float(levels.stop)
+
+        trade.current_stop = applied_stop
+        self._transition(
+            trade, leg.label, "stop_moved_to_breakeven",
+            f"the {leg.label} stop to {refused_stop:g} was refused: that level is "
+            f"behind our fill of {fill:g} and would have closed the trade at a loss. "
+            f"The stop was moved to breakeven ({applied_stop:g}) instead, and the "
+            f"position is still managed to the final target {trade.plan.final_target:g}",
+            payload={"refused_stop": refused_stop, "breakeven_stop": applied_stop,
+                     "fill_price": fill, "previous_stop": old_stop})
+        self._save(trade)
+        self._notify(
+            trade.trade_id, f"stop:{leg.label}",
+            f"[STOP MOVED] {leg.label.upper()}: the stop to {refused_stop:g} was "
+            f"refused - that level is behind our fill of {fill:g} and would have "
+            f"closed the trade at a loss. The broker-side stop was moved to "
+            f"breakeven ({applied_stop:g}) on position {position.id}. The position "
+            f"is still OPEN and is still managed to the final target "
+            f"{trade.plan.final_target:g}.")
         return self._ensure_final_target(trade, position)
 
     def _defer_stop(self, trade: ManagedTrade, leg: ExitLeg, reason: str) -> dict:
@@ -1841,7 +2441,7 @@ class ExecutionEngine:
     def reconcile_trade(self, trade: ManagedTrade) -> dict:
         """Reconcile one trade against the broker's orders and positions."""
         position = self._position_for(trade.trade_id)
-        order = self._existing_order(trade.trade_id)
+        order = self._existing_order(trade.trade_id, allow_cache=False)
 
         if position is POSITIONS_UNREADABLE:
             # Reconciliation is the last place a live trade could be written

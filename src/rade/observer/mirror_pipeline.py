@@ -51,6 +51,11 @@ STATUS_CONFLICT = "conflict"
 #: because "how many signals arrive too late" is a question worth being able to
 #: count. It is never executed: the engine only acts on ``paper_intent``.
 STATUS_STALE = "stale"
+#: A target-hit announcement from the trader ("Tp 2 hit, +150 pip"). It is not
+#: a new call: the engine uses it to close the matching leg of a trade it is
+#: already managing. The free channel sends these for every account, and the
+#: pipeline used to throw all of them away as recaps.
+STATUS_EXIT_ANNOUNCEMENT = "exit_announcement"
 
 #: How old a NOW signal may be when it reaches the pipeline, in seconds.
 #:
@@ -119,6 +124,47 @@ _RECAP_MARKERS = re.compile(
     r"\b(closed|booked|pips?|profit|hit\s+tp|tp\s*\d*\s*hit|result|recap|running)\b",
     re.IGNORECASE,
 )
+
+# Target-hit announcements are the only exit information the free channel
+# gives. They have no symbol or direction, so the pip value is the fingerprint:
+# the channel's convention is 10 pips to one XAUUSD point, and "Tp 2 hit,
+# +150 pip" says that target was 15.0 points from the published entry.
+EXIT_LEG_RE = re.compile(
+    r"\b(?:TP|TARGET)\s*(?P<legs>[1-4](?:\s*,\s*[1-4])*)\s*(?:hit|closed)\b",
+    re.IGNORECASE,
+)
+EXIT_PIPS_RE = re.compile(r"(?P<pips>\d{1,5}(?:\.\d+)?)\s*pips?\b", re.IGNORECASE)
+
+#: The channel counts ten pips per point on XAUUSD. The matching test in the
+#: archive was exact for 170 of 187 announcements, so this is a fingerprint,
+#: not a guess.
+PIPS_PER_POINT = 10.0
+
+
+def parse_exit_announcement(text: str | None) -> dict[str, Any] | None:
+    """Parse a target-hit announcement into legs and the pip fingerprint.
+
+    Returns ``None`` for ordinary chatter and for a recap without a leg and a
+    pip value. Multiple legs ("Tp 1,2 hit, +150 pip") are expanded in order;
+    the pip value names the highest target reached, which is what the engine
+    uses to identify the trade.
+    """
+    body = text or ""
+    # Only the channel's live "Tp N hit" grammar is management information. A
+    # retrospective "closed at TP2, +120 pips. Great week" is still a recap:
+    # it has no hit verb, and acting on it days later would be wrong.
+    match = EXIT_LEG_RE.search(body)
+    if match is None:
+        return None
+    pips = EXIT_PIPS_RE.search(body)
+    if pips is None:
+        return None
+    legs = sorted({int(value) for value in re.findall(r"\d", match.group("legs"))
+                   if 1 <= int(value) <= 3})
+    if not legs:
+        return None
+    return {"legs": legs, "pips": float(pips.group("pips")),
+            "pips_per_point": PIPS_PER_POINT}
 
 
 def count_entry_lines(text: str | None) -> int:
@@ -603,6 +649,17 @@ def evaluate_message(
 
     entries = count_entry_lines(text)
     if entries == 0:
+        # A target hit is management information for a trade we already hold.
+        # Treat it as its own disposition rather than a discarded recap, so the
+        # listener can hand it to the executor and the dashboard can count it.
+        exit_signal = parse_exit_announcement(text)
+        if exit_signal is not None:
+            legs = ", ".join(f"TP{item}" for item in exit_signal["legs"])
+            return _result(
+                key, STATUS_EXIT_ANNOUNCEMENT,
+                f"{legs} hit at {exit_signal['pips']:g} pips from the trader's entry",
+                signal=exit_signal,
+                note=f"Copy the announced exit for {legs} on a matching open trade.")
         if _RECAP_MARKERS.search(text):
             return _result(key, STATUS_IGNORED, "recap/result post, not a trade call")
         return _result(key, STATUS_IGNORED, "message is not a recognised signal")
@@ -957,6 +1014,10 @@ def evaluate_message(
         "max_trade_risk_usd": risk.max_trade_risk_usd,
         "risk_fraction": risk.risk_fraction,
         "equity_at_sizing": round(equity, 2),
+        # The engine may reuse this number only when it came from a live
+        # provider. A fixed paper equity would make the breaker read a stale
+        # account value and let a real drawdown through.
+        "equity_is_live": risk.equity_provider is not None,
         "risk_budget": round(risk_budget, 2),
         "estimated_stop_risk_before_slippage_and_fees": round(estimated_stop_risk, 2),
         "quote": quote_block,
@@ -1029,6 +1090,18 @@ class Ledger(Protocol):
     def counts(self) -> dict[str, int]:
         ...
 
+    def save_shadow(self, event_key: str, payload: dict[str, Any]) -> None:
+        """Store one call's shadow outcome on its existing event row."""
+        ...
+
+    def get_shadow(self, event_key: str) -> dict[str, Any] | None:
+        """Read the shadow record for one call, if it has one."""
+        ...
+
+    def shadow_rows(self, since: datetime, until: datetime) -> list[dict[str, Any]]:
+        """Every event with a shadow record in the time window."""
+        ...
+
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS mirror_events (
@@ -1045,6 +1118,7 @@ CREATE TABLE IF NOT EXISTS mirror_events (
     signal_json   TEXT,
     intent_json   TEXT,
     source        TEXT NOT NULL,
+    shadow_json   TEXT,
     UNIQUE (channel, message_id, revision)
 );
 CREATE INDEX IF NOT EXISTS ix_mirror_events_status ON mirror_events(status);
@@ -1164,6 +1238,10 @@ class SQLiteIntentLedger:
             "signal_json": "TEXT",
             "intent_json": "TEXT",
             "source": "TEXT NOT NULL DEFAULT 'unknown'",
+            # Phase 4: simulated outcomes for a call, stored on the event it
+            # came from. No separate table is needed to answer the question
+            # "did copying this call work?".
+            "shadow_json": "TEXT",
         }
         for column, decl in additions.items():
             if column not in have:
@@ -1288,6 +1366,42 @@ class SQLiteIntentLedger:
         with self._connect() as con:
             return {status: n for status, n in con.execute(
                 "SELECT status, COUNT(*) FROM mirror_events GROUP BY status")}
+
+    def save_shadow(self, event_key: str, payload: dict[str, Any]) -> None:
+        with self._connect() as con:
+            con.execute("UPDATE mirror_events SET shadow_json=? WHERE event_key=?",
+                        (json.dumps(payload, sort_keys=True), event_key))
+
+    def get_shadow(self, event_key: str) -> dict[str, Any] | None:
+        with self._connect() as con:
+            row = con.execute("SELECT shadow_json FROM mirror_events WHERE event_key=?",
+                              (event_key,)).fetchone()
+        if not row or not row[0]:
+            return None
+        try:
+            value = json.loads(row[0])
+        except (TypeError, ValueError):
+            return None
+        return value if isinstance(value, dict) else None
+
+    def shadow_rows(self, since: datetime, until: datetime) -> list[dict[str, Any]]:
+        with self._connect() as con:
+            rows = con.execute(
+                """SELECT event_key, message_id, posted_at, received_at, shadow_json
+                   FROM mirror_events
+                   WHERE shadow_json IS NOT NULL AND received_at BETWEEN ? AND ?
+                   ORDER BY received_at ASC""",
+                (as_utc(since).isoformat(), as_utc(until).isoformat())).fetchall()
+        keys = ("event_key", "message_id", "posted_at", "received_at", "shadow")
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(zip(keys, row))
+            try:
+                item["shadow"] = json.loads(item["shadow"] or "{}")
+            except (TypeError, ValueError):
+                item["shadow"] = {}
+            out.append(item)
+        return out
 
     # -- notifications ----------------------------------------------------
     #
@@ -1451,11 +1565,14 @@ class SQLiteIntentLedger:
         with self._connect() as con:
             cur = con.execute(
                 """UPDATE mirror_trades SET
-                     state=?, legs_done=?, broker_order_id=?, broker_position_id=?,
+                     targets_json=?, plan_json=?, state=?, legs_done=?,
+                     broker_order_id=?, broker_position_id=?,
                      fill_price=?, current_stop=?, management_stopped=?, note=?,
                      updated_at=?
                    WHERE trade_id=?""",
-                (row.get("state", "validated"), int(row.get("legs_done", 0) or 0),
+                (json.dumps(row.get("targets") or [], sort_keys=True),
+                 json.dumps(row.get("plan") or {}, sort_keys=True),
+                 row.get("state", "validated"), int(row.get("legs_done", 0) or 0),
                  _opt_int(row.get("broker_order_id")),
                  _opt_int(row.get("broker_position_id")),
                  _opt_float(row.get("fill_price")),
@@ -1648,8 +1765,17 @@ def process_once(
     quote_error: str | None = None,
     now: datetime | None = None,
     duplicate_window_s: float = 900.0,
+    exit_announcements: bool = False,
 ) -> PipelineResult:
-    """Evaluate a message and record it exactly once."""
+    """Evaluate a message and record it exactly once.
+
+    ``exit_announcements`` gates the whole announcement feature, classification
+    included. While it is off, a "Tp N hit" message is recorded as the ordinary
+    ``ignored`` recap the store already accepts - writing the newer
+    ``exit_announcement`` status against a database that has not had migration
+    0008 applied would be rejected by Postgres, the row would never be claimed,
+    and the listener cursor would retry it forever.
+    """
     # Only a later revision needs the earlier one. Reading it on every message
     # would put a database round-trip on the hot path for the common case,
     # which is a message seen for the first time.
@@ -1698,6 +1824,19 @@ def process_once(
         result = evaluate_message(message, instrument=instrument, risk=risk,
                                   quote=quote, quote_error=quote_error, now=now,
                                   previous=previous)
+        if (not exit_announcements
+                and result.status == STATUS_EXIT_ANNOUNCEMENT):
+            # The feature switch is off. Record the message under the status
+            # every deployed database already accepts, so the cursor can never
+            # wedge on a schema that has not been migrated yet.
+            result = PipelineResult(
+                result.event_key, STATUS_IGNORED,
+                f"{result.reason}; announcement exits are switched off",
+                None, None,
+                f"Recorded as a recap: announcement exits are switched off "
+                f"(message {message.message_id}).",
+                duplicate=False,
+            )
     outcome = ledger.claim(message, result)
 
     if outcome == CLAIM_INSERTED:
