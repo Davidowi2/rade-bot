@@ -844,6 +844,17 @@ def make_handler(service: MirrorService, *, log: Any = None):
     return Handler
 
 
+def _classify_announcements(copy_exits: bool, shadow_announcements: bool) -> bool:
+    """Whether target-hit messages get the exit_announcement disposition.
+
+    The two switches are deliberately separate. Shadow mode can observe and
+    measure the announcements while the executor still refuses to act on them;
+    otherwise there is no way to validate the source before trusting it with
+    live closes. Classification is safe once migrations 0008/0009 are applied.
+    """
+    return bool(copy_exits or shadow_announcements)
+
+
 def start_listener_if_configured(ledger: Any, log: Any = print,
                                  executor: Any = None) -> ListenerHandle:
     """Start the Telegram listener beside the API when MIRROR_RUN_LISTENER=1.
@@ -990,6 +1001,8 @@ def start_listener_if_configured(ledger: Any, log: Any = print,
         # Shadow measurement is independent of MIRROR_EXECUTE: it runs beside
         # live copying so the decision to trust this source is made on real
         # fills, not on the archive's already-won trades.
+        copy_exits = _truthy(os.getenv("MIRROR_COPY_EXITS", "0"))
+        shadow_announcements = _truthy(os.getenv("MIRROR_SHADOW_ANNOUNCEMENTS", "0"))
         shadow = None
         if _truthy(os.getenv("MIRROR_SHADOW", "1")):
             shadow = ShadowObserver(
@@ -1020,10 +1033,9 @@ def start_listener_if_configured(ledger: Any, log: Any = print,
             log=log,
             executor=executor,
             shadow=shadow,
-            # Same switch as the executor: while it is off, "Tp N hit" messages
-            # are recorded as ordinary recaps. Turning it on also switches the
-            # exit_announcement status on, which requires migration 0008.
-            copy_exits=_truthy(os.getenv("MIRROR_COPY_EXITS", "0")),
+            # Classification can be on for shadow measurement while the
+            # executor stays off. Both paths need migrations 0008/0009 first.
+            copy_exits=_classify_announcements(copy_exits, shadow_announcements),
         )
         handle.thread = start_listener_thread(
             client_factory=make_client,

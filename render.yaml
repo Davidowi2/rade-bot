@@ -218,6 +218,10 @@ services:
       # MIRROR_COPY_EXITS=1 here (or in the dashboard), then restart.
       - key: MIRROR_COPY_EXITS
         value: "0"
+      # Shadow may classify and measure announcements while live closes stay
+      # OFF. Requires migrations 0008 + 0009 (both applied 2026-11-27).
+      - key: MIRROR_SHADOW_ANNOUNCEMENTS
+        value: "1"
       - key: MIRROR_EXIT_POLICY
         value: "hold_to_final"
       - key: MIRROR_ANNOUNCEMENT_TOLERANCE_PIPS

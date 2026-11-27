@@ -16,6 +16,7 @@ from rade.observer.mirror_pipeline import (
     evaluate_message,
 )
 from rade.observer.shadow import ShadowObserver, shadow_summary
+from rade.observer.service import _classify_announcements
 
 from tests.test_mirror_listener import make_listener, msg, quote_now
 
@@ -32,6 +33,17 @@ def signal_result(text: str, at: datetime, bid: float, ask: float):
     return evaluate_message(envelope(text, 100 + int(at.timestamp()) % 1000, at),
                             instrument=INSTRUMENT, risk=RISK,
                             quote=MarketQuote(bid, ask, at))
+
+
+def test_shadow_can_measure_announcements_while_live_closes_stay_off(tmp_path):
+    """The rollout needs classification ON and execution OFF at the same time.
+
+    Otherwise shadow mode can never validate the announcements before they are
+    trusted with live closes - the whole point of the safety-first deploy.
+    """
+    assert _classify_announcements(copy_exits=False, shadow_announcements=True) is True
+    assert _classify_announcements(copy_exits=False, shadow_announcements=False) is False
+    assert _classify_announcements(copy_exits=True, shadow_announcements=False) is True
 
 
 def test_a_call_records_our_fill_and_the_drift_from_his_entry(tmp_path):
