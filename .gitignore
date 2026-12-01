@@ -42,3 +42,6 @@ desktop.ini
 
 # python env built for the 3.13 interpreter (numpy blocked by App Control)
 .venv313/
+
+# pytest scratch dirs (sandbox blocks bulk delete)
+.pytest_tmp*/

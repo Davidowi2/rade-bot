@@ -101,6 +101,31 @@ def test_healthz_is_public_and_reports_the_listener_state(live):
     assert "@source" not in json.dumps(body)
 
 
+def test_the_root_answers_a_monitor_without_a_token(live):
+    """A monitor pointed at the domain, not the health path, must not read DOWN.
+
+    Everything outside ``/healthz`` was authenticated, so the root answered
+    401. UptimeRobot treats a 401 as down, which means a monitor configured
+    with the bare domain reported a running service as dead. The root now
+    answers, and says nothing about the channel, the account or the store.
+    """
+    status, body = call(live, "/")
+    assert status == 200
+    assert body == {"service": "rade-mirror", "status": "ok"}
+    assert "@source" not in json.dumps(body)
+
+
+def test_the_root_answers_head_because_uptimerobot_sends_head(live):
+    """The free tier sends HEAD only. A GET-only handler reads as down."""
+    status, _ = call(live, "/", method="HEAD")
+    assert status == 200
+
+
+def test_healthz_answers_head_too(live):
+    status, _ = call(live, "/healthz", method="HEAD")
+    assert status == 200
+
+
 def test_healthz_is_503_when_the_expected_listener_is_dead(tmp_path):
     """A dead intake must not look like a healthy service."""
     ledger = SQLiteIntentLedger(tmp_path / "l.sqlite")

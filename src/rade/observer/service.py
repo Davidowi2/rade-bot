@@ -1,8 +1,9 @@
 """Read-only HTTP service for the mirror.
 
-Two endpoints are public: ``/healthz`` (for Render's health check) and
-``/robots.txt``. Everything under ``/api`` requires a bearer token, because the
-data includes the trader's calls and the account's paper sizing.
+``/healthz`` (Render's health check) and the bare ``/`` are public, so a monitor
+pointed at either one answers. ``/robots.txt`` is answered without touching the
+service. Everything under ``/api`` requires a bearer token, because the data
+includes the trader's calls and the account's paper sizing.
 
 There is no order endpoint. Reads are the default; the only writes are
 ``/api/pause`` and ``/api/resume``, which flip the kill switch in the ledger and
@@ -43,6 +44,12 @@ MAX_LIMIT = 200
 DEFAULT_LIMIT = 50
 #: A pause request carries a reason and a name. Anything larger is not that.
 MAX_WRITE_BODY = 4096
+
+#: Paths answerable without the bearer token. ``/healthz`` is Render's health
+#: check; ``/`` exists because a monitor configured with the bare domain has
+#: nowhere else to go, and a 401 there is indistinguishable from a dead service.
+#: Neither reveals the channel, the account or the trader's calls.
+PUBLIC_PATHS = frozenset({"/", "/healthz"})
 
 #: A heartbeat older than this means the listener is not ticking, even if the
 #: process is still up.
@@ -543,6 +550,16 @@ class MirrorService:
         limit = _limit_from(query)
         statuses = query.get("status")
 
+        if path == "/":
+            # A monitor pointed at the bare domain must not read as DOWN. The
+            # root said 401 because everything outside /healthz is
+            # authenticated, and 401 is a failure to UptimeRobot - so a monitor
+            # configured with the domain instead of the health path reported
+            # the service dead while it was running. The root now answers, and
+            # says nothing beyond "this process is up": no listener state, no
+            # counts, nothing an unauthenticated caller can use.
+            return 200, {"service": "rade-mirror", "status": "ok"}
+
         if path == "/healthz":
             listener = self.listener_state()
             healthy = bool(listener.get("healthy"))
@@ -743,7 +760,7 @@ def make_handler(service: MirrorService, *, log: Any = None):
                 self.wfile.write(body)
                 return
 
-            if path != "/healthz" and not self._authorised():
+            if path not in PUBLIC_PATHS and not self._authorised():
                 self._send(401, {"error": "unauthorised"})
                 return
 
