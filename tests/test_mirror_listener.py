@@ -306,6 +306,24 @@ def test_gap_fill_processes_every_message_after_the_cursor(tmp_path):
     assert runtime.events == 3
 
 
+def test_a_catch_up_keeps_the_heartbeat_fresh(tmp_path):
+    """A long replay must not look like a dead listener.
+
+    On 2026-11-20 and 2026-11-25 Render replaced the instance with
+    ``server_failed: HTTP health check failed with status code 503``. The
+    health check reads the heartbeat file, and nothing wrote to it while a
+    catch-up was running, so a backlog replay made a working listener look
+    dead - and the replacement replayed the same backlog. The beat now comes
+    from inside the loop.
+    """
+    runtime = _runtime(tmp_path, [msg(1, text=SELL), msg(2, text=BUY)])
+    beat = tmp_path / "beat.json"
+    assert not beat.exists()
+    asyncio.run(runtime.gap_fill())
+    assert beat.exists(), "no heartbeat was written during the catch-up"
+    assert json.loads(beat.read_text())["phase"] == "catching_up"
+
+
 def test_a_message_that_fails_mid_batch_is_retried_not_dropped(tmp_path):
     """A failure must leave the cursor below it, or the message is lost.
 

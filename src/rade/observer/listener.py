@@ -488,6 +488,7 @@ class Runtime:
         # crash halfway through would reload that position - losing the message
         # even though the batch never finished.
         self.listener.defer_cursor_writes = True
+        last_beat = 0.0
         try:
             async for message in self.client.iter_messages(self.entity, **kwargs):
                 mid = int(message.id)
@@ -497,6 +498,16 @@ class Runtime:
                     failed.append(mid)
                 if payload.get("status") != "duplicate":
                     self.events += 1
+                # A catch-up can run for minutes on a large backlog. Without a
+                # beat from inside it the heartbeat file goes stale, /healthz
+                # answers 503, Render replaces the instance mid-replay, and the
+                # next start replays the same backlog - the restart loop that
+                # made an outage look like a code fault. The listener is
+                # demonstrably alive here, so it says so.
+                now = time.monotonic()
+                if now - last_beat >= HEARTBEAT_INTERVAL_S:
+                    last_beat = now
+                    self.heartbeat("catching_up")
         finally:
             self.listener.defer_cursor_writes = False
 

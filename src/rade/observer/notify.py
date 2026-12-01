@@ -33,6 +33,13 @@ API_ROOT = "https://api.telegram.org"
 #: Delay before the second attempt; each further attempt doubles it.
 RETRY_BASE_DELAY_S = 0.5
 
+#: Telegram rejects anything longer than 4096 UTF-16 code units with
+#: HTTP 400 "Bad Request: message is too long", and the alert is simply lost -
+#: it was recorded as failed and never seen. A blocked reason can quote the
+#: whole refusal, which is long enough to cross the limit on its own.
+MAX_MESSAGE_UNITS = 4096
+TRUNCATION_MARK = "\n… (truncated) "
+
 #: How many times a single notification is attempted before it is recorded as
 #: failed. A failure is never silently swallowed.
 DEFAULT_ATTEMPTS = 3
@@ -59,6 +66,52 @@ class Notifier(Protocol):
         ...
 
 
+def _units(text: str) -> int:
+    """Length as Telegram counts it: UTF-16 code units, not code points."""
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _take_head(text: str, budget: int) -> str:
+    out: list[str] = []
+    used = 0
+    for char in text:
+        width = 2 if ord(char) > 0xFFFF else 1
+        if used + width > budget:
+            break
+        out.append(char)
+        used += width
+    return "".join(out)
+
+
+def _take_tail(text: str, budget: int) -> str:
+    out: list[str] = []
+    used = 0
+    for char in reversed(text):
+        width = 2 if ord(char) > 0xFFFF else 1
+        if used + width > budget:
+            break
+        out.append(char)
+        used += width
+    return "".join(reversed(out))
+
+
+def fit_message(text: str, limit: int = MAX_MESSAGE_UNITS) -> str:
+    """Trim a message to what the Bot API will accept.
+
+    The head carries the header and the first sentence of the reason; the tail
+    carries the execution line, which is the part the operator acts on. Cutting
+    only the end would drop the one line that says whether an order was placed,
+    so the middle is what gets dropped.
+    """
+    if _units(text) <= limit:
+        return text
+    budget = max(0, limit - _units(TRUNCATION_MARK))
+    head_budget = budget * 3 // 5
+    return (_take_head(text, head_budget)
+            + TRUNCATION_MARK
+            + _take_tail(text, budget - head_budget))
+
+
 def _scrub(text: str, secret: str) -> str:
     if secret:
         text = text.replace(secret, "***")
@@ -83,6 +136,9 @@ class BotFatherNotifier:
     def send(self, text: str) -> tuple[bool, str]:
         if not self.token or not self.chat_id:
             return False, "bot token or chat id is not configured"
+        # Fit first, unconditionally: a message the API rejects for length is
+        # not a delivery failure a retry can fix, and the alert is lost.
+        text = fit_message(text)
         try:
             resp = self._post(
                 f"{API_ROOT}/bot{self.token}/sendMessage",
