@@ -204,6 +204,21 @@ explicit instruction.
 | A price gap straight past TP1 to the final target | The final target closes it; the stop move is not attempted | Avoids a modification racing the broker's own exit |
 | Spread and slippage limits | Left at the blueprint's `5` price units | Far too wide for gold, and deliberately **not** guessed at — see S3 |
 
+### A6 — A stop move carries the final target in the same modification
+
+Not stated in the instruction, and it should have been. The broker replaces a
+position's protective pair rather than patching one level, so a modification
+that names only the stop leaves the position with a stop and **no target**. The
+repair path then asks for the target on its own, which the broker refuses.
+
+On 2026-12-02 that produced two failures on the same mechanism: trade
+`RADE-e2f2e9a3` stopped automatic management with "the final take profit could
+not be re-attached", and `RADE-22773cde` was recorded as closing "before any
+ladder step ran" when the stop move had both run and closed it.
+
+The stop and the target are now sent together. A trade whose stop move closes
+the position is recorded as such, with the level that closed it.
+
 ---
 
 ## 6. Sizing and risk

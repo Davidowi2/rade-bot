@@ -1369,13 +1369,17 @@ def test_a_final_target_the_broker_does_not_carry_stops_management(tmp_path):
     The position would be unprotected on the upside, so a human has to look.
     """
     class SilentTargetRefuser(FakeBroker):
+        """Applies the stop, attaches no target, and reports success.
+
+        A stop move now carries the target in the same call, so the refusal
+        has to be selective for the case to still be about the target: the
+        stop lands, the target silently does not.
+        """
+
         def modify_position(self, *, position_id, stop_loss=None, take_profit=None):
-            if take_profit is not None:
-                # Accept the request and attach nothing.
-                self.modify_calls.append({"position_id": position_id,
-                                          "stop_loss": stop_loss,
-                                          "take_profit": take_profit})
-                return True
+            self.modify_calls.append({"position_id": position_id,
+                                      "stop_loss": stop_loss,
+                                      "take_profit": take_profit})
             return super().modify_position(position_id=position_id,
                                            stop_loss=stop_loss)
 

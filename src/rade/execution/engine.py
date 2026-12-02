@@ -1989,8 +1989,17 @@ class ExecutionEngine:
                     trade, f"the {leg.label} stop move was refused: {reason}")
             return self._defer_stop(trade, leg, reason)
 
+        # The stop and the target are sent together. A stop-only modification
+        # leaves the position with a stop and no take profit - the broker
+        # replaces the protective pair rather than patching one level - and the
+        # repair path then asks for the target on its own, which the broker
+        # refuses. That refusal stopped automatic management on the 2026-12-02
+        # trade RADE-e2f2e9a3 with "the final take profit could not be
+        # re-attached". One call cannot drop what it carries.
         try:
-            applied = self.broker.modify_position(position_id=position.id, stop_loss=new_stop)
+            applied = self.broker.modify_position(
+                position_id=position.id, stop_loss=new_stop,
+                take_profit=self._final_target_of(trade))
         except BrokerError as exc:
             return self._defer_stop(trade, leg, str(exc))
         if not applied:
@@ -1999,6 +2008,20 @@ class ExecutionEngine:
 
         verified, observation = self._verify_stop(trade, position, new_stop)
         if not verified:
+            # A move that was accepted and then cannot be read back because
+            # the position is gone is not a deferred retry: the stop this pass
+            # armed is what took the trade out. Deferring it left the 2026-12-02
+            # trade RADE-22773cde with current_stop still at the original level
+            # and a note saying no ladder step had run, when the step had both
+            # run and closed the position.
+            if self._position_for(trade.trade_id) is None:
+                trade.current_stop = new_stop
+                return self._finish(
+                    trade,
+                    reason=(f"the {leg.label} stop move to {new_stop:g} was "
+                            f"accepted by the broker and the position closed on "
+                            f"it before the move could be read back"),
+                    close=self._observed_close(trade))
             return self._defer_stop(
                 trade, leg,
                 f"the stop move to {new_stop:g} was not confirmed by the broker: "
@@ -2071,8 +2094,9 @@ class ExecutionEngine:
                     "leg": leg.label, "stop": old_stop, "reason": reason}
 
         try:
-            applied = self.broker.modify_position(position_id=position.id,
-                                                   stop_loss=fill)
+            applied = self.broker.modify_position(
+                position_id=position.id, stop_loss=fill,
+                take_profit=self._final_target_of(trade))
         except BrokerError as exc:
             return self._defer_stop(trade, leg, str(exc))
         if not applied:
@@ -2137,6 +2161,17 @@ class ExecutionEngine:
         self._save(trade)
         return {"error": True, "retry": True, "trade_id": trade.trade_id,
                 "reason": reason, "attempt": attempts}
+
+    def _final_target_of(self, trade: ManagedTrade) -> float | None:
+        """The target to keep attached, or ``None`` when the plan has none.
+
+        A stop move must carry the target with it. ``None`` means "no target
+        to set", never "set the target to zero": a zero would be sent to the
+        broker as a level and rejected, which is the failure this is here to
+        avoid.
+        """
+        final = float(trade.plan.final_target or 0.0)
+        return final if final > 0 else None
 
     def _ensure_final_target(self, trade: ManagedTrade, position: BrokerPosition) -> dict:
         """Keep the final take profit attached.
