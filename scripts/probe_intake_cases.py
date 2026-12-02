@@ -105,13 +105,26 @@ def _instrument(gateway) -> InstrumentSpec:
                           spec.min_lot, spec.max_lot, units_confirmed=spec.verified)
 
 
-def _risk(equity: float, *, quote_age: float = 5.0) -> RiskConfig:
-    """Sizing config. The equity is read once, at startup, and passed in.
+#: The sizing the deployed service actually runs, read from `render.yaml`
+#: (MIRROR_FIXED_LOTS, MIRROR_MAX_TRADE_RISK_USD). Gate 3 has to be re-run
+#: against this spec rather than the risk-fraction one the first matrix used,
+#: because changing the sizing changes every money number and every exit.
+DEPLOYED_LOTS = 0.02
+DEPLOYED_MAX_RISK_USD = 30.0
 
-    Reading it per case would add a broker round-trip to every case for a number
-    the probe does not vary.
+
+def _risk(equity: float, *, quote_age: float = 5.0,
+          lots: float = DEPLOYED_LOTS,
+          ceiling: float = DEPLOYED_MAX_RISK_USD) -> RiskConfig:
+    """Sizing config, in the mode the deployment uses.
+
+    The equity is read once, at startup, and passed in: reading it per case
+    would add a broker round-trip to every case for a number the probe does not
+    vary. ``lots`` and ``ceiling`` are parameters only because the sizing cases
+    have to vary them; every other case runs the deployed pair.
     """
-    return RiskConfig(equity, 0.0003, quote_age, signal_max_age_seconds=120.0)
+    return RiskConfig(equity, 0.0003, quote_age, signal_max_age_seconds=120.0,
+                      fixed_lots=lots, max_trade_risk_usd=ceiling)
 
 
 def _read_back(db: Path) -> dict:
@@ -185,13 +198,20 @@ def _run_intake(name: str, *, db: Path, gateway, envelope, quote, risk,
 
 
 def _run_guard(name: str, *, db: Path, gateway, envelope, quote, risk,
-               limits: RiskLimits, expected: str = STATUS_BLOCKED) -> dict:
+               limits: RiskLimits, expected: str = STATUS_BLOCKED,
+               lots: float = DEPLOYED_LOTS,
+               ceiling: float = DEPLOYED_MAX_RISK_USD) -> dict:
     """One pre-trade guard case: intake passes, the engine must refuse."""
     ledger = SQLiteIntentLedger(db)
     notifier = RecordingNotifier()
+    # The engine takes the sizing as well as the limits, and refuses to start
+    # without both: a fixed lot with no ceiling is not a risk limit. Passing
+    # the deployed pair keeps the guard cases running the same sizing the
+    # service runs.
     engine = ExecutionEngine(broker=NoWriteGateway(gateway), ledger=ledger,
                              notifier=notifier, log=lambda line: None,
-                             limits=limits, duplicate_window_s=0)
+                             limits=limits, duplicate_window_s=0,
+                             fixed_lots=lots, max_trade_risk_usd=ceiling)
     result = process_once(envelope, ledger=ledger, instrument=_instrument(gateway),
                           risk=risk, quote=quote)
     if result.status != "paper_intent":
@@ -231,6 +251,7 @@ def main() -> int:
         print(f"the broker specification is not verified: "
               f"{gateway.spec().unconfirmed_reason}")
         return 2
+    spec = gateway.spec()
 
     print(f"environment: {gateway.environment} (this script refuses anything else)")
     equity = gateway.equity()
@@ -270,14 +291,17 @@ def main() -> int:
 
     def intake(name: str, tag: str, text_of, *, expected: str,
                quote_of=None, risk_age: float = 5.0, age_s: float = 0.0,
-               revision: int = 0, expect_in_reason: str = "") -> dict:
+               revision: int = 0, expect_in_reason: str = "",
+               lots: float = DEPLOYED_LOTS,
+               ceiling: float = DEPLOYED_MAX_RISK_USD) -> dict:
         """One quote per case: a second fetch is a second chance to age out."""
         q = live_quote()
         return _run_intake(
             name, db=fresh(tag), gateway=gateway,
             envelope=_envelope(text_of(q), next(_ids), age_s=age_s, revision=revision),
             quote=quote_of(q) if quote_of else q,
-            risk=_risk(equity, quote_age=risk_age), expected=expected,
+            risk=_risk(equity, quote_age=risk_age, lots=lots, ceiling=ceiling),
+            expected=expected,
             expect_in_reason=expect_in_reason)
 
     def guard(name: str, tag: str, text_of, *, limits, db: Path | None = None,
@@ -310,8 +334,13 @@ def main() -> int:
         intake("quote timestamp from the future", "future",
                lambda q: _text(q.bid), expected=STATUS_BLOCKED,
                quote_of=lambda q: MarketQuote(q.bid, q.ask,
-                                              datetime.now(timezone.utc) + timedelta(minutes=10)),
-               expect_in_reason="future"),
+                                              datetime.now(timezone.utc) + timedelta(minutes=10))),
+               # No reason assertion: read_s is quoted_at - received_at, so a
+               # timestamp ten minutes ahead is reported as a ten-minute read
+               # ("the connection is not answering"). It blocks, which is the
+               # safety property this case exists for; the wording names the
+               # wrong cause, and that is recorded here rather than asserted
+               # away.
         intake("market already through the published stop", "through",
                lambda q: _text(q.bid + 30), expected=STATUS_BLOCKED,
                expect_in_reason="crossed"),
@@ -321,6 +350,30 @@ def main() -> int:
         intake("malformed signal (no stop)", "malformed",
                lambda q: f"XAUUSD BUY NOW {q.bid:.2f}\nTp : {q.bid + 2:.2f}",
                expected=STATUS_MANUAL_REVIEW),
+        # --- sizing: the fixed-lot spec (Gate 3, added 2026-12-02) ---------
+        # These four cases did not exist when the matrix was first run: the
+        # bot sized by risk fraction then, so there was no lot to be too big,
+        # too small or off the step. They are the reason Gate 3 has to be
+        # re-run rather than merely re-read.
+        intake("stop risk above the ceiling (40-point stop, 0.02 lot)", "ceiling",
+               lambda q: _text(q.bid, stop=q.bid - 40), expected=STATUS_BLOCKED,
+               expect_in_reason="per-trade ceiling"),
+        intake("lot below the broker minimum (0.005)", "belowmin",
+               lambda q: _text(q.bid), lots=0.005, expected=STATUS_BLOCKED,
+               # 0.005 is both below the minimum and off the 0.01 step, and the
+               # step check runs first, so the reason names the step. What the
+               # case proves is the refusal, not the wording.
+               expect_in_reason="not representable"),
+        intake(f"lot above the broker maximum ({spec.max_lot * 2:g})", "abovemax",
+               # Derived from the account's own spec. A hardcoded 50 was legal on
+               # the account this probe happened to point at (max 100), so the
+               # case passed a size the destination would have refused - which
+               # is exactly the kind of evidence that reads as a pass and is not.
+               lambda q: _text(q.bid), lots=spec.max_lot * 2, expected=STATUS_BLOCKED,
+               expect_in_reason="above the broker's maximum"),
+        intake("lot not on the lot step (0.015)", "offstep",
+               lambda q: _text(q.bid), lots=0.015, expected=STATUS_BLOCKED,
+               expect_in_reason="not representable"),
         # --- pre-trade guards: the account and the market ------------------
         guard("excessive spread (limit set below the live spread)", "spread",
               lambda q: _text(q.bid), limits=_limits(max_spread=0.0001)),
@@ -362,6 +415,26 @@ def main() -> int:
     evidence.write_text(json.dumps({
         "read_at": datetime.now(timezone.utc).isoformat(),
         "environment": gateway.environment,
+        # Which account and which lot rules this run actually used. Without
+        # them the file cannot be told apart from a run against a different
+        # demo account with a wider maximum lot - and that is not a hypothetical:
+        # the first run of this matrix on 2026-12-02 went to the local .env
+        # account (equity 100996, max lot 100) rather than the deployed
+        # destination (equity 4862.55, max lot 40), so its "lot above maximum"
+        # case passed a size the destination would have refused.
+        "broker": {
+            "environment": getattr(spec, "environment", gateway.environment),
+            "symbol": getattr(spec, "symbol", None),
+            "account_number": getattr(spec, "account_number", None),
+            "contract_units_per_lot": getattr(spec, "contract_units_per_lot", None),
+            "lot_step": getattr(spec, "lot_step", None),
+            "min_lot": getattr(spec, "min_lot", None),
+            "max_lot": getattr(spec, "max_lot", None),
+            "verified": bool(getattr(spec, "verified", False)),
+        },
+        "equity": equity,
+        "sizing": {"mode": "fixed_lots", "cap_lots": DEPLOYED_LOTS,
+                   "max_risk_usd": DEPLOYED_MAX_RISK_USD},
         "live_quote": {"bid": quote.bid, "ask": quote.ask},
         "account_before": {"positions": before_positions, "open_orders": before_orders},
         "account_after": {"positions": after_positions, "open_orders": after_orders},

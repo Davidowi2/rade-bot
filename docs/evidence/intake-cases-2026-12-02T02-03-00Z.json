@@ -1,0 +1,385 @@
+{
+  "read_at": "2026-12-02T02:03:00.933144+00:00",
+  "environment": "demo",
+  "broker": {
+    "environment": "demo",
+    "symbol": "XAUUSD",
+    "account_number": 1,
+    "contract_units_per_lot": 100.0,
+    "lot_step": 0.01,
+    "min_lot": 0.01,
+    "max_lot": 40.0,
+    "verified": true
+  },
+  "equity": 4862.55,
+  "sizing": {
+    "mode": "fixed_lots",
+    "cap_lots": 0.02,
+    "max_risk_usd": 30.0
+  },
+  "live_quote": {
+    "bid": 3584.95,
+    "ask": 3585.03
+  },
+  "account_before": {
+    "positions": 0,
+    "open_orders": 0
+  },
+  "account_after": {
+    "positions": 0,
+    "open_orders": 0
+  },
+  "cases": [
+    {
+      "case": "delayed signal (recovered 10 min after it was posted)",
+      "expected": "stale",
+      "status": "stale",
+      "reason": "the signal is stale: it was posted 10m before it reached the pipeline, beyond the 2m limit (MIRROR_MAX_SIGNAL_AGE_S); a late signal is not the trade that was published",
+      "ledger": {
+        "state": "stale",
+        "reason": "the signal is stale: it was posted 10m before it reached the pipeline, beyond the 2m limit (MIRROR_MAX_SIGNAL_AGE_S); a late signal is not the trade that was published",
+        "has_intent": false,
+        "size": null
+      },
+      "signal_text": "XAUUSD BUY NOW 3584.44\nSl : 3575.44\nTp : 3585.44\nTp : 3586.44\nTp : 3587.44",
+      "quote": {
+        "bid": 3584.44,
+        "ask": 3584.52,
+        "quoted_at": "2026-12-02T02:02:27.721594+00:00",
+        "age_s": 0.0
+      },
+      "problems": []
+    },
+    {
+      "case": "stale quote (60 s old, 5 s budget)",
+      "expected": "blocked",
+      "status": "blocked",
+      "reason": "broker quote is stale",
+      "ledger": {
+        "state": "blocked",
+        "reason": "broker quote is stale",
+        "has_intent": false,
+        "size": null
+      },
+      "signal_text": "XAUUSD BUY NOW 3584.34\nSl : 3575.34\nTp : 3585.34\nTp : 3586.34\nTp : 3587.34",
+      "quote": {
+        "bid": 3584.34,
+        "ask": 3584.42,
+        "quoted_at": "2026-12-02T02:01:29.580365+00:00",
+        "age_s": 60.0
+      },
+      "problems": []
+    },
+    {
+      "case": "crossed book (ask below bid)",
+      "expected": "blocked",
+      "status": "blocked",
+      "reason": "broker quote is invalid (bid=3603.68, ask=3563.76)",
+      "ledger": {
+        "state": "blocked",
+        "reason": "broker quote is invalid (bid=3603.68, ask=3563.76)",
+        "has_intent": false,
+        "size": null
+      },
+      "signal_text": "XAUUSD BUY NOW 3583.68\nSl : 3574.68\nTp : 3584.68\nTp : 3585.68\nTp : 3586.68",
+      "quote": {
+        "bid": 3603.68,
+        "ask": 3563.76,
+        "quoted_at": "2026-12-02T02:02:31.391173+00:00",
+        "age_s": -0.0
+      },
+      "problems": []
+    },
+    {
+      "case": "quote timestamp from the future",
+      "expected": "blocked",
+      "status": "blocked",
+      "reason": "reading the broker quote took 10m, beyond the 15s ceiling; the connection is not answering, so no price can be trusted",
+      "ledger": {
+        "state": "blocked",
+        "reason": "reading the broker quote took 10m, beyond the 15s ceiling; the connection is not answering, so no price can be trusted",
+        "has_intent": false,
+        "size": null
+      },
+      "signal_text": "XAUUSD BUY NOW 3583.79\nSl : 3574.79\nTp : 3584.79\nTp : 3585.79\nTp : 3586.79",
+      "quote": {
+        "bid": 3583.79,
+        "ask": 3583.87,
+        "quoted_at": "2026-12-02T02:12:33.228489+00:00",
+        "age_s": -600.0
+      },
+      "problems": []
+    },
+    {
+      "case": "market already through the published stop",
+      "expected": "blocked",
+      "status": "blocked",
+      "reason": "market has already crossed the published stop",
+      "ledger": {
+        "state": "blocked",
+        "reason": "market has already crossed the published stop",
+        "has_intent": false,
+        "size": null
+      },
+      "signal_text": "XAUUSD BUY NOW 3614.03\nSl : 3605.03\nTp : 3615.03\nTp : 3616.03\nTp : 3617.03",
+      "quote": {
+        "bid": 3584.03,
+        "ask": 3584.11,
+        "quoted_at": "2026-12-02T02:02:35.088050+00:00",
+        "age_s": 0.0
+      },
+      "problems": []
+    },
+    {
+      "case": "edited signal (revision 1)",
+      "expected": "manual_review",
+      "status": "manual_review",
+      "reason": "edited signal; the earlier revision could not be read, so whether it opened a position is unknown",
+      "ledger": {
+        "state": "manual_review",
+        "reason": "edited signal; the earlier revision could not be read, so whether it opened a position is unknown",
+        "has_intent": false,
+        "size": null
+      },
+      "signal_text": "XAUUSD BUY NOW 3584.25\nSl : 3575.25\nTp : 3585.25\nTp : 3586.25\nTp : 3587.25",
+      "quote": {
+        "bid": 3584.25,
+        "ask": 3584.33,
+        "quoted_at": "2026-12-02T02:02:37.018184+00:00",
+        "age_s": 0.0
+      },
+      "problems": []
+    },
+    {
+      "case": "malformed signal (no stop)",
+      "expected": "manual_review",
+      "status": "manual_review",
+      "reason": "entry, stop, and at least one target are required",
+      "ledger": {
+        "state": "manual_review",
+        "reason": "entry, stop, and at least one target are required",
+        "has_intent": false,
+        "size": null
+      },
+      "signal_text": "XAUUSD BUY NOW 3584.10\nTp : 3586.10",
+      "quote": {
+        "bid": 3584.1,
+        "ask": 3584.18,
+        "quoted_at": "2026-12-02T02:02:38.834531+00:00",
+        "age_s": 0.0
+      },
+      "problems": []
+    },
+    {
+      "case": "stop risk above the ceiling (40-point stop, 0.02 lot)",
+      "expected": "blocked",
+      "status": "blocked",
+      "reason": "the smallest tradeable lot 0.01 would risk $40.08 over a 40.08 stop, above the $30.00 per-trade ceiling; the stop is too wide to copy inside the budget",
+      "ledger": {
+        "state": "blocked",
+        "reason": "the smallest tradeable lot 0.01 would risk $40.08 over a 40.08 stop, above the $30.00 per-trade ceiling; the stop is too wide to copy inside the budget",
+        "has_intent": false,
+        "size": null
+      },
+      "signal_text": "XAUUSD BUY NOW 3584.19\nSl : 3544.19\nTp : 3585.19\nTp : 3586.19\nTp : 3587.19",
+      "quote": {
+        "bid": 3584.19,
+        "ask": 3584.27,
+        "quoted_at": "2026-12-02T02:02:40.700593+00:00",
+        "age_s": 0.0
+      },
+      "problems": []
+    },
+    {
+      "case": "lot below the broker minimum (0.005)",
+      "expected": "blocked",
+      "status": "blocked",
+      "reason": "the lot 0.005 is not representable at the broker's lot step 0.01 (0.005 / 0.01 = 0.500000, not a whole number of steps)",
+      "ledger": {
+        "state": "blocked",
+        "reason": "the lot 0.005 is not representable at the broker's lot step 0.01 (0.005 / 0.01 = 0.500000, not a whole number of steps)",
+        "has_intent": false,
+        "size": null
+      },
+      "signal_text": "XAUUSD BUY NOW 3584.10\nSl : 3575.10\nTp : 3585.10\nTp : 3586.10\nTp : 3587.10",
+      "quote": {
+        "bid": 3584.1,
+        "ask": 3584.18,
+        "quoted_at": "2026-12-02T02:02:42.570338+00:00",
+        "age_s": 0.0
+      },
+      "problems": []
+    },
+    {
+      "case": "lot above the broker maximum (80)",
+      "expected": "blocked",
+      "status": "blocked",
+      "reason": "the lot 80 is above the broker's maximum of 40",
+      "ledger": {
+        "state": "blocked",
+        "reason": "the lot 80 is above the broker's maximum of 40",
+        "has_intent": false,
+        "size": null
+      },
+      "signal_text": "XAUUSD BUY NOW 3583.80\nSl : 3574.80\nTp : 3584.80\nTp : 3585.80\nTp : 3586.80",
+      "quote": {
+        "bid": 3583.8,
+        "ask": 3583.88,
+        "quoted_at": "2026-12-02T02:02:44.389422+00:00",
+        "age_s": 0.0
+      },
+      "problems": []
+    },
+    {
+      "case": "lot not on the lot step (0.015)",
+      "expected": "blocked",
+      "status": "blocked",
+      "reason": "the lot 0.015 is not representable at the broker's lot step 0.01 (0.015 / 0.01 = 1.500000, not a whole number of steps)",
+      "ledger": {
+        "state": "blocked",
+        "reason": "the lot 0.015 is not representable at the broker's lot step 0.01 (0.015 / 0.01 = 1.500000, not a whole number of steps)",
+        "has_intent": false,
+        "size": null
+      },
+      "signal_text": "XAUUSD BUY NOW 3583.86\nSl : 3574.86\nTp : 3584.86\nTp : 3585.86\nTp : 3586.86",
+      "quote": {
+        "bid": 3583.86,
+        "ask": 3583.94,
+        "quoted_at": "2026-12-02T02:02:46.238723+00:00",
+        "age_s": 0.0
+      },
+      "problems": []
+    },
+    {
+      "case": "excessive spread (limit set below the live spread)",
+      "expected": "blocked",
+      "status": "blocked",
+      "reason": "the spread is 0.08, wider than the 0.0001 limit",
+      "ledger": {
+        "state": "blocked",
+        "broker_order_id": null,
+        "broker_position_id": null,
+        "note": "the spread is 0.08, wider than the 0.0001 limit",
+        "size": 0.02
+      },
+      "checks": [
+        {
+          "check": "pause",
+          "ok": true,
+          "detail": "not paused"
+        },
+        {
+          "check": "equity",
+          "ok": true,
+          "detail": "equity 4862.55"
+        },
+        {
+          "check": "max_drawdown",
+          "ok": true,
+          "detail": "equity 4862.55 against a floor of 4619.42 (peak 4862.55, limit 5.00%)"
+        },
+        {
+          "check": "daily_loss",
+          "ok": true,
+          "detail": "equity 4862.55 against a floor of 4765.3 (day start 4862.55, limit 2.00%)"
+        },
+        {
+          "check": "max_open_positions",
+          "ok": true,
+          "detail": "0 open against a limit of 3"
+        },
+        {
+          "check": "max_spread",
+          "ok": false,
+          "detail": "spread 0.08 against a limit of 0.0001"
+        }
+      ],
+      "notifications": [
+        "[BLOCKED] the spread is 0.08, wider than the 0.0001 limit"
+      ],
+      "signal_text": "XAUUSD BUY NOW 3583.96\nSl : 3574.96\nTp : 3584.96\nTp : 3585.96\nTp : 3586.96",
+      "problems": []
+    },
+    {
+      "case": "excessive slippage (entry 3.00 from the market, limit 0.01)",
+      "expected": "blocked",
+      "status": "blocked",
+      "reason": "the market is 3 away from the published entry, beyond the 0.01 slippage limit; the published risk geometry no longer applies",
+      "ledger": {
+        "state": "blocked",
+        "broker_order_id": null,
+        "broker_position_id": null,
+        "note": "the market is 3 away from the published entry, beyond the 0.01 slippage limit; the published risk geometry no longer applies",
+        "size": 0.02
+      },
+      "checks": [
+        {
+          "check": "pause",
+          "ok": true,
+          "detail": "not paused"
+        },
+        {
+          "check": "equity",
+          "ok": true,
+          "detail": "equity 4862.55"
+        },
+        {
+          "check": "max_drawdown",
+          "ok": true,
+          "detail": "equity 4862.55 against a floor of 4619.42 (peak 4862.55, limit 5.00%)"
+        },
+        {
+          "check": "daily_loss",
+          "ok": true,
+          "detail": "equity 4862.55 against a floor of 4765.3 (day start 4862.55, limit 2.00%)"
+        },
+        {
+          "check": "max_open_positions",
+          "ok": true,
+          "detail": "0 open against a limit of 3"
+        },
+        {
+          "check": "max_spread",
+          "ok": true,
+          "detail": "spread 0.08 against a limit of 5"
+        },
+        {
+          "check": "max_slippage",
+          "ok": false,
+          "detail": "the market is 3 from the published entry, against a limit of 0.01"
+        }
+      ],
+      "notifications": [
+        "[BLOCKED] the market is 3 away from the published entry, beyond the 0.01 slippage limit; the published risk geometry no longer applies"
+      ],
+      "signal_text": "XAUUSD BUY NOW 3586.90\nSl : 3577.90\nTp : 3587.90\nTp : 3588.90\nTp : 3589.90",
+      "problems": []
+    },
+    {
+      "case": "pause enabled (switch set before the signal)",
+      "expected": "blocked",
+      "status": "blocked",
+      "reason": "execution is paused: probe: pause switch",
+      "ledger": {
+        "state": "blocked",
+        "broker_order_id": null,
+        "broker_position_id": null,
+        "note": "execution is paused: probe: pause switch",
+        "size": 0.02
+      },
+      "checks": [
+        {
+          "check": "pause",
+          "ok": false,
+          "detail": "probe: pause switch"
+        }
+      ],
+      "notifications": [
+        "[BLOCKED] execution is paused: probe: pause switch"
+      ],
+      "signal_text": "XAUUSD BUY NOW 3583.87\nSl : 3574.87\nTp : 3584.87\nTp : 3585.87\nTp : 3586.87",
+      "problems": []
+    }
+  ],
+  "failures": []
+}
