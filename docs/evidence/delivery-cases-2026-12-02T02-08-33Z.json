@@ -1,0 +1,106 @@
+{
+  "read_at": "2026-12-02T02:08:33.709601+00:00",
+  "broker": "in-memory double (tests.test_execution.FakeBroker)",
+  "network": "none",
+  "sizing": {
+    "mode": "fixed_lots",
+    "cap_lots": 0.03,
+    "max_risk_usd": 50.0
+  },
+  "cases": [
+    {
+      "case": "duplicate text with a new message id",
+      "expected": "one order, second message not_copied",
+      "observed": {
+        "orders": 1,
+        "second_state": "not_copied",
+        "reason": "an identical signal was already copied as trade RADE-b135f8fd83f05c6c8ea0e88b (message 100); this is the same call posted again, so it is not copied twice"
+      },
+      "problems": []
+    },
+    {
+      "case": "reconnect gap replayed",
+      "expected": "three intents, then three duplicates",
+      "observed": {
+        "first_pass": [
+          "paper_intent",
+          "paper_intent",
+          "paper_intent"
+        ],
+        "second_pass": [
+          "duplicate",
+          "duplicate",
+          "duplicate"
+        ]
+      },
+      "problems": []
+    },
+    {
+      "case": "broker-rejected order",
+      "expected": "rejected, one attempt, no position",
+      "observed": {
+        "state": "rejected",
+        "attempts": 1,
+        "positions": 0
+      },
+      "problems": []
+    },
+    {
+      "case": "stop move after TP1",
+      "expected": "stop moves to TP1, nothing closed, still open",
+      "observed": {
+        "stop_moved": true,
+        "closed_qty": 0.0,
+        "stop_now": 3910.0,
+        "legs_done": 1
+      },
+      "problems": []
+    },
+    {
+      "case": "TP3 closure",
+      "expected": "waits for the attached target, then takes over",
+      "observed": {
+        "waited": true,
+        "close_calls": 1,
+        "state": "closed"
+      },
+      "problems": []
+    },
+    {
+      "case": "restart mid-trade",
+      "expected": "adopted, no second order, still open",
+      "observed": {
+        "orders_before": 1,
+        "orders_after": 1,
+        "reconcile": {
+          "considered": 1,
+          "open": 1,
+          "closed": 0
+        }
+      },
+      "problems": []
+    },
+    {
+      "case": "unreadable position read",
+      "expected": "no close, no write-off, still open",
+      "observed": {
+        "closed": 0,
+        "errors": 1,
+        "close_calls": 0,
+        "state": "open"
+      },
+      "problems": []
+    },
+    {
+      "case": "orphaned position",
+      "expected": "reported once, not closed",
+      "observed": {
+        "orphaned": 1,
+        "orphan_trade_id": "RADE-b135f8fd83f05c6c8ea0e88b",
+        "close_calls": 0
+      },
+      "problems": []
+    }
+  ],
+  "failures": []
+}

@@ -309,6 +309,11 @@ an unverified state.
 **Evidence:** one ledger row per case, the notification transcript, and the
 broker order count delta per case.
 
+**Status 2026-12-02:** re-run against the fixed-lot spec and the settled exit
+policy. 14 intake/sizing cases against the real demo destination account and 8
+delivery/management cases against the engine, no order submitted by either.
+See `docs/31-gate3-evidence.md`.
+
 ### Gate 4 — Deployment readiness
 
 Known constraint (blueprint, **verified as an intention**): the free Render tier
