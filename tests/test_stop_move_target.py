@@ -216,3 +216,88 @@ def test_the_breakeven_repair_also_carries_the_target(tmp_path):
     assert move["stop_loss"] == pytest.approx(3911.4), "breakeven, not the loss level"
     assert move["take_profit"] == pytest.approx(3900.0)
     assert broker.position_book[0].take_profit_id is not None
+
+
+# ---------------------------------------------------------------------------
+# A review trade whose position is gone must not hold the only slot for ever
+# ---------------------------------------------------------------------------
+
+def _park_in_review(ledger, trade_id):
+    row = ledger.get_trade(trade_id)
+    row["state"] = STATE_REVIEW
+    row["management_stopped"] = True
+    ledger.update_trade(row)
+
+
+def test_a_review_trade_whose_position_is_gone_is_closed(tmp_path):
+    """2026-12-02: the position closed, the row stayed review, trading stopped."""
+    broker = FakeBroker()
+    engine, ledger, trade_id = _open_a_trade(tmp_path, broker)
+    _park_in_review(ledger, trade_id)
+    broker.position_book.clear()          # the broker no longer holds it
+
+    summary = engine.manage()
+
+    assert summary["review_resolved"] == 1
+    trade = ManagedTrade.from_row(ledger.get_trade(trade_id))
+    assert trade.state == STATE_CLOSED
+    assert "waiting for review" in trade.note
+
+
+def test_a_review_trade_with_a_live_position_is_left_for_the_human(tmp_path):
+    """Resolving a gone position must not become managing a live one."""
+    broker = FakeBroker()
+    engine, ledger, trade_id = _open_a_trade(tmp_path, broker)
+    _park_in_review(ledger, trade_id)
+
+    summary = engine.manage()
+
+    assert summary["review_resolved"] == 0
+    assert ManagedTrade.from_row(ledger.get_trade(trade_id)).state == STATE_REVIEW
+    assert broker.modify_calls == [], "a review trade must not be managed"
+
+
+def test_an_unreadable_position_feed_does_not_close_a_review_trade(tmp_path):
+    """A failed read is not evidence the position is gone."""
+    broker = FakeBroker()
+    engine, ledger, trade_id = _open_a_trade(tmp_path, broker)
+    _park_in_review(ledger, trade_id)
+    broker.fail_positions = True
+
+    summary = engine.manage()
+
+    assert summary["review_resolved"] == 0
+    assert ManagedTrade.from_row(ledger.get_trade(trade_id)).state == STATE_REVIEW
+
+
+def test_the_slot_is_free_again_after_a_review_trade_is_resolved(tmp_path):
+    """The point of the fix: the next signal is not refused for a ghost."""
+    broker = FakeBroker()
+    engine, ledger, trade_id = _open_a_trade(tmp_path, broker)
+    _park_in_review(ledger, trade_id)
+    broker.position_book.clear()
+    engine.manage()
+
+    later = evaluated("XAUUSD SELL NOW 3915\nSl : 3925\nTp : 3908\nTp : 3900", mid=777)
+    outcome = engine.execute(later, envelope(
+        "XAUUSD SELL NOW 3915\nSl : 3925\nTp : 3908\nTp : 3900", mid=777))
+
+    assert outcome.get("executed") is True, (
+        f"the next signal was still refused: {outcome.get('reason')!r}")
+
+
+def test_a_review_trade_that_never_filled_is_left_for_the_human(tmp_path):
+    """No position id means an order may still be live; nothing to conclude."""
+    broker = FakeBroker()
+    broker.withhold_fill = True
+    engine, ledger, _ = engine_for(tmp_path, broker, fill_timeout_s=0.0)
+    result = evaluated()
+    engine.execute(result, envelope())
+    trade_id = trade_id_for(result.event_key)
+    engine.manage()
+    assert ManagedTrade.from_row(ledger.get_trade(trade_id)).state == STATE_REVIEW
+
+    summary = engine.manage()
+
+    assert summary["review_resolved"] == 0
+    assert ManagedTrade.from_row(ledger.get_trade(trade_id)).state == STATE_REVIEW

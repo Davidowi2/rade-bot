@@ -219,6 +219,16 @@ ladder step ran" when the stop move had both run and closed it.
 The stop and the target are now sent together. A trade whose stop move closes
 the position is recorded as such, with the level that closed it.
 
+There was a second consequence, and it stopped trading outright. A trade in
+review counts against the open-position allowance, and nothing moved one out of
+review: `reconcile()` skips them by design and only runs at startup. The
+2026-12-02 review trade outlived its position, so every later signal was
+refused with "1 positions are already open and the limit is 1" while the
+account held none. The management pass now closes a review trade whose position
+the broker no longer holds. It does not manage it — no stop is moved and no
+order is placed — and a trade with no position id, or with an unreadable
+position feed, is left for the human exactly as before.
+
 ---
 
 ## 6. Sizing and risk

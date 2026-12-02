@@ -1659,7 +1659,45 @@ class ExecutionEngine:
                 summary["partial"] += 1
             elif outcome.get("stopped"):
                 summary["stopped"] += 1
+        summary["review_resolved"] = self._resolve_closed_reviews()
         return summary
+
+    def _resolve_closed_reviews(self) -> int:
+        """Close review trades whose position the broker no longer holds.
+
+        A trade flagged for a human is not managed, but it is not frozen
+        either. If the position is gone the trade is over, and leaving it open
+        occupies the open-position allowance for ever: ``POSITION_STATES``
+        includes review, and nothing else ever moves a review trade out of it.
+
+        That is not hypothetical. The 2026-12-02 review trade outlived its
+        position and every later signal was blocked with "1 positions are
+        already open and the limit is 1" while the account held none.
+
+        Management stays stopped - nothing here moves a stop or places an
+        order. It records that the position is gone, which the broker has
+        already published. An unreadable position feed is not "gone", so a
+        failed read leaves the trade exactly where it is.
+        """
+        resolved = 0
+        for row in self.ledger.list_trades(states=(STATE_REVIEW,)):
+            trade = ManagedTrade.from_row(row)
+            if trade is None:
+                continue
+            if not trade.broker_position_id:
+                # Never filled. An order may still be live at the broker, which
+                # is exactly what a human is being asked to check; there is no
+                # position whose disappearance could settle it.
+                continue
+            if self._position_for(trade.trade_id) is not None:
+                continue
+            self._finish(
+                trade,
+                reason=("the position closed at the broker while the trade was "
+                        "waiting for review"),
+                close=self._observed_close(trade))
+            resolved += 1
+        return resolved
 
     def _confirm_or_wait(self, trade: ManagedTrade) -> dict | None:
         """Confirm an accepted order's fill, or report that it is still waiting.
