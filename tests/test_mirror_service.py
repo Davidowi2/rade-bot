@@ -243,6 +243,22 @@ def test_status_never_contains_a_secret_value(live, monkeypatch):
     assert body["config"]["notifier"] is True
 
 
+def test_status_reports_the_exit_switches_from_the_running_environment(live, monkeypatch):
+    """The blueprint is not the process.
+
+    Both switches live in ``render.yaml`` as blueprint defaults, and an
+    existing service does not inherit those. On 2026-12-02
+    ``MIRROR_SHADOW_ANNOUNCEMENTS`` was in the blueprint and absent from the
+    running service, so shadow recorded calls and could never resolve one.
+    Reporting the value the process actually holds is what makes that visible.
+    """
+    monkeypatch.setenv("MIRROR_COPY_EXITS", "0")
+    monkeypatch.setenv("MIRROR_SHADOW_ANNOUNCEMENTS", "1")
+    _, body = call(live, "/api/status", token=TOKEN)
+    assert body["config"]["copy_exits"] is False
+    assert body["config"]["shadow_announcements"] is True
+
+
 def test_events_returns_newest_first(live):
     status, body = call(live, "/api/events?limit=10", token=TOKEN)
     assert status == 200

@@ -495,6 +495,15 @@ class MirrorService:
             # the confirmed policy is "hold_to_final". A status field that
             # names a policy the bot is not running is worse than no field.
             "exit_policy": _configured_exit_policy(self.executor),
+            # The two switches that decide what a target-hit message does.
+            # They live in render.yaml as blueprint defaults, which an existing
+            # service does not inherit - on 2026-12-02 the shadow switch was in
+            # the blueprint and absent from the running service, so shadow
+            # recorded calls and could never resolve one. Reported from the
+            # process's own environment, so the answer is the running value and
+            # not what a file says it should be.
+            "copy_exits": _truthy(os.getenv("MIRROR_COPY_EXITS")),
+            "shadow_announcements": _truthy(os.getenv("MIRROR_SHADOW_ANNOUNCEMENTS")),
         }
 
     def execution_state(self) -> dict:
