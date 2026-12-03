@@ -49,7 +49,7 @@ MAX_WRITE_BODY = 4096
 #: check; ``/`` exists because a monitor configured with the bare domain has
 #: nowhere else to go, and a 401 there is indistinguishable from a dead service.
 #: Neither reveals the channel, the account or the trader's calls.
-PUBLIC_PATHS = frozenset({"/", "/healthz"})
+PUBLIC_PATHS = frozenset({"/", "/healthz", "/livez"})
 
 #: A heartbeat older than this means the listener is not ticking, even if the
 #: process is still up.
@@ -568,6 +568,24 @@ class MirrorService:
             # says nothing beyond "this process is up": no listener state, no
             # counts, nothing an unauthenticated caller can use.
             return 200, {"service": "rade-mirror", "status": "ok"}
+
+        if path == "/livez":
+            # Liveness only: "this process is running and can answer". It says
+            # nothing about Telegram.
+            #
+            # It exists because /healthz is both the monitor's signal and
+            # Render's health-check path, and those two want opposite answers
+            # when the listener dies. On 2026-12-03 a revoked Telegram session
+            # made /healthz 503, which failed Render's health check, so the
+            # deploy never completed and the instance stopped being routed -
+            # the read-only API and the execution path went down with the
+            # listener, and the only fix (changing TELEGRAM_SESSION) needed a
+            # deploy that could not finish. Liveness is now what Render asks
+            # for, so a broken listener can be fixed by deploying; /healthz
+            # stays honest so a monitor still shouts about it.
+            return 200, {"status": "ok",
+                         "uptime_s": round(time.time() - self.started_at, 1),
+                         "time": _now_iso()}
 
         if path == "/healthz":
             listener = self.listener_state()

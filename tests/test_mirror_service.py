@@ -126,6 +126,38 @@ def test_healthz_answers_head_too(live):
     assert status == 200
 
 
+def test_livez_is_public_and_says_only_that_the_process_is_up(live):
+    status, body = call(live, "/livez")
+    assert status == 200
+    assert body["status"] == "ok"
+    assert set(body) == {"status", "uptime_s", "time"}
+    assert "@source" not in json.dumps(body)
+
+
+def test_livez_stays_200_when_the_listener_is_dead(tmp_path):
+    """Liveness must not depend on Telegram.
+
+    On 2026-12-03 a revoked session made /healthz answer 503, which failed
+    Render's health check, so the deploy that would have replaced the session
+    could never complete. Liveness is what Render asks for, and it must not
+    inherit the listener's state - otherwise the only fix needs a deploy that
+    the fault itself prevents.
+    """
+    ledger = SQLiteIntentLedger(tmp_path / "l.sqlite")
+    service = MirrorService(ledger, token=TOKEN,
+                            heartbeat_path=tmp_path / "none.json",
+                            listener_expected=True)
+    service.started_at = time.time() - 1000   # past the startup grace
+
+    assert service.route("/healthz", {})[0] == 503
+    assert service.route("/livez", {})[0] == 200
+
+
+def test_livez_answers_head_because_render_probes_it(live):
+    status, _ = call(live, "/livez", method="HEAD")
+    assert status == 200
+
+
 def test_healthz_is_503_when_the_expected_listener_is_dead(tmp_path):
     """A dead intake must not look like a healthy service."""
     ledger = SQLiteIntentLedger(tmp_path / "l.sqlite")

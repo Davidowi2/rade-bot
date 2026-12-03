@@ -149,7 +149,7 @@ Ledger ........................ SQLite | Supabase
                                         one message per lifecycle event
   ▼
 HTTP service ................. service.py
-  /healthz · /api/status · /api/trades · /api/events · /api/intents
+  /livez · /healthz · /api/status · /api/trades · /api/events · /api/intents
   /api/review · POST /api/pause · POST /api/resume
   ▼
 Dashboard .................... web/index.html (static, Vercel)
@@ -325,10 +325,29 @@ residual gap accepted in writing, or a host that does not spin down.
 
 To specify and then drill:
 
-* **Monitoring:** `/healthz` already returns 503 on a stale heartbeat, which
-  makes Render restart the service. Alerts on: stale heartbeat, failed
-  notification, listener error, `orphaned_positions` non-empty, and any trade
-  sitting in an unverified state.
+* **Monitoring:** two endpoints, and they answer different questions.
+  `/livez` is liveness — 200 whenever the process can answer — and it is what
+  Render's `healthCheckPath` points at. `/healthz` is readiness — 503 on a
+  stale heartbeat or a dead listener — and it is what the external monitor must
+  watch. Alerts on: stale heartbeat, failed notification, listener error,
+  `orphaned_positions` non-empty, and any trade sitting in an unverified state.
+
+  **The split is deliberate, and it costs something.** Until 2026-12-03
+  `/healthz` was also Render's health check, so a dead listener made Render
+  restart the service. On 2026-12-03 a revoked Telegram session made
+  `/healthz` answer 503, which failed the health check, so the deploy carrying
+  the replacement session could never complete — the fault blocked its own
+  repair, and the instance stopped being routed, taking the read-only API and
+  the execution path down with the listener. Liveness no longer inherits the
+  listener's state, so a broken listener can be fixed by deploying.
+
+  What was given up: Render will no longer restart the service on a stale
+  heartbeat. A hung listener now stays hung until the monitor alerts a human or
+  the listener's own reconnect (`MIRROR_RECONNECT_S`) recovers it. If
+  automatic recovery is wanted back, it has to be an explicit self-restart that
+  does not depend on the health check. **A monitor pointed at `/healthz` is
+  therefore not optional** — with `/livez` as the deploy gate, `/healthz` is
+  the only thing that will tell anyone the intake has died.
 * **Secrets:** already `sync: false` in the blueprint and read from the
   environment; nothing secret is committed. Confirm the destination's
   credentials follow the same rule before they exist.

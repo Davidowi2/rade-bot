@@ -38,7 +38,12 @@ services:
     branch: main
     buildCommand: pip install -r requirements-mirror.txt
     startCommand: python -m rade.observer.service
-    healthCheckPath: /healthz
+    # Liveness, not readiness. /healthz answers 503 when the Telegram listener
+    # is dead, and as the health-check path that made a revoked session
+    # unfixable on 2026-12-03: the deploy never completed, so the env change
+    # that would have repaired it could not take effect. Point the external
+    # monitor at /healthz instead, so a dead listener still shouts.
+    healthCheckPath: /livez
     autoDeploy: true
     envVars:
       - key: PYTHON_VERSION
