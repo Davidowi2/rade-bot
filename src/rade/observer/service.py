@@ -1405,8 +1405,13 @@ def main(argv: list[str] | None = None) -> int:
               "a reconnect-only catch-up would always be refused as stale, which "
               "is why MIRROR_CATCHUP_EVERY_S exists", flush=True)
     httpd = ThreadingHTTPServer(("0.0.0.0", port), handler)
-    print(f"listening on :{port}; read-only; store={type(service.ledger).__name__}",
-          flush=True)
+    # The HTTP API is read-only, but the process is not: the execution path
+    # places and manages broker orders. Saying "read-only" here contradicted
+    # the line a few logs earlier that announced the execution path starting,
+    # and a boot log that contradicts itself is worse than no boot log.
+    print(f"listening on :{port}; http api is read-only; "
+          f"execution path {'active' if service.executor is not None else 'absent'}; "
+          f"store={type(service.ledger).__name__}", flush=True)
 
     try:
         httpd.serve_forever()

@@ -761,3 +761,40 @@ def test_one_unprocessable_message_does_not_stop_the_intake(tmp_path):
     assert any("stale" in error for error in runtime.errors)
     stored = {row["message_id"] for row in runtime.listener.ledger.recent()}
     assert {1, 3} <= stored
+
+
+def test_the_startup_line_says_whether_orders_are_placed(tmp_path):
+    """The boot log must not contradict itself.
+
+    The listener used to announce "no broker write path exists in this
+    process" on every start, from the days when it was true. It stopped being
+    true when the execution path was added, and the line then sat directly
+    under "demo execution path started" in the same boot log. An operator
+    reading the log could not tell which was true.
+    """
+    client = FakeClient([msg(1)])
+    runtime = _runtime(tmp_path, [], client=client, start_at="latest",
+                       catchup_every=0, reconnect_every=0)
+    lines: list[str] = []
+    runtime.log = lines.append
+
+    asyncio.run(runtime.run(seconds=0.3))
+
+    said = [line for line in lines if line.startswith("listening;")]
+    assert said, "the listener never announced itself"
+    assert "read-only" in said[0], \
+        "with no executor the line must say the process is read-only"
+
+    runtime = _runtime(tmp_path, [], client=client, start_at="latest",
+                       catchup_every=0, reconnect_every=0)
+    runtime.listener.executor = object()
+    lines = []
+    runtime.log = lines.append
+
+    asyncio.run(runtime.run(seconds=0.3))
+
+    said = [line for line in lines if line.startswith("listening;")]
+    assert said, "the listener never announced itself"
+    assert "read-only" not in said[0], \
+        "with an executor the line must not claim there is no write path"
+    assert "execution path active" in said[0]

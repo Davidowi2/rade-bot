@@ -666,7 +666,9 @@ class Runtime:
         self.heartbeat(self.phase())
         self.log(f"listening; poll every {self.catchup_every:.0f}s, "
                  f"reconnect every {self.reconnect_every:.0f}s; "
-                 "no broker write path exists in this process")
+                 + ("execution path active, orders are placed from this loop"
+                    if getattr(self.listener, "executor", None) is not None else
+                    "read-only, no broker write path in this process"))
 
         while not self._stop:
             if deadline is not None and time.monotonic() >= deadline:
