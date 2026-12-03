@@ -143,8 +143,12 @@ def push() -> int:
     print(f"env updated: {len(pairs)} vars, TELEGRAM_SESSION {'replaced' if replaced else 'added'} (HTTP {status})")
 
     STORE.unlink(missing_ok=True)
-    SESSION_FILE.unlink(missing_ok=True)
-    STATE.unlink(missing_ok=True)
+    # Telethon appends ".session" to the name it is given, so the credential on
+    # disk is relogin_session.session - not relogin_session. Removing only the
+    # latter leaves a live auth key behind, and any local script that opened it
+    # would log in with the deployed service's key and get it revoked again.
+    for path in (SESSION_FILE, SESSION_FILE.with_suffix(".session"), STATE):
+        path.unlink(missing_ok=True)
     print("local session files removed. A deploy is needed to pick the change up.")
     return 0
 
