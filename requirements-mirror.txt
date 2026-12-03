@@ -1,9 +1,18 @@
 # Runtime dependencies for the mirror service and listener only.
-# Deliberately excludes pandas/numpy/pyarrow: the deployed process never reads
-# the research data, and a smaller image builds faster on a free tier.
+#
+# The deployed process never reads the research data, so nothing here asks for
+# pandas/numpy/pyarrow directly. They still arrive as tradelocker's own
+# requirements - the build installs pandas and numpy regardless. That is not a
+# choice this file can make while tradelocker needs them, and the earlier claim
+# that the image excluded them was simply wrong.
+#
+# tradelocker is bounded on purpose. Left as ">=0.1" the resolver walks back
+# through twenty releases, because the older ones pin pandas==2.1.1 and fight
+# the rest of the set; pip itself warns the resolution is taking too long.
+# 0.56 is the line that runs today, so the bound only removes dead ends.
 python-dotenv>=1.0
 pydantic>=2.6
 pydantic-settings>=2.2
 requests>=2.32
 telethon>=1.36
-tradelocker>=0.1
+tradelocker>=0.56,<0.57
