@@ -1385,12 +1385,15 @@ class SQLiteIntentLedger:
         return value if isinstance(value, dict) else None
 
     def shadow_rows(self, since: datetime, until: datetime) -> list[dict[str, Any]]:
+        # Filtered on ``posted_at`` for the same reason as the store-backed
+        # ledger: the window is bounded by an announcement's posted time, and
+        # ``received_at`` trails it by the delivery lag. See store.py.
         with self._connect() as con:
             rows = con.execute(
                 """SELECT event_key, message_id, posted_at, received_at, shadow_json
                    FROM mirror_events
-                   WHERE shadow_json IS NOT NULL AND received_at BETWEEN ? AND ?
-                   ORDER BY received_at ASC""",
+                   WHERE shadow_json IS NOT NULL AND posted_at BETWEEN ? AND ?
+                   ORDER BY posted_at ASC""",
                 (as_utc(since).isoformat(), as_utc(until).isoformat())).fetchall()
         keys = ("event_key", "message_id", "posted_at", "received_at", "shadow")
         out: list[dict[str, Any]] = []

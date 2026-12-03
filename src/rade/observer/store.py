@@ -297,13 +297,20 @@ class SupabaseLedger:
         return None
 
     def shadow_rows(self, since: datetime, until: datetime) -> list[dict[str, Any]]:
+        # The window is expressed in ``posted_at`` - the channel's own clock -
+        # and not in ``received_at``. Callers bound it with an announcement's
+        # posted time, and ``received_at`` is always later than that by however
+        # long the message took to arrive. Filtering on the receive stamp meant
+        # a call and its own exit announcement, posted a second apart, could not
+        # see each other: the call's receive stamp was after the announcement's
+        # posted time, so it fell outside the window and never resolved.
         _, body = self.transport.request(
             "GET", TABLE,
             params={"select": "event_key,message_id,posted_at,received_at,shadow_json",
                     "shadow_json": "not.is.null",
-                    "and": (f"(received_at.gte.{since.isoformat()},"
-                            f"received_at.lte.{until.isoformat()})"),
-                    "order": "received_at.asc",
+                    "and": (f"(posted_at.gte.{since.isoformat()},"
+                            f"posted_at.lte.{until.isoformat()})"),
+                    "order": "posted_at.asc",
                     "limit": "5000"},
         )
         out: list[dict[str, Any]] = []

@@ -225,3 +225,135 @@ def test_the_listener_runs_the_shadow_observer(tmp_path):
     listener.process_message(msg(1))
 
     assert recorder.seen == [STATUS_PAPER_INTENT]
+
+
+def test_a_call_resolves_against_an_announcement_posted_a_second_later(tmp_path):
+    """Delivery lag must not hide a call from its own announcement.
+
+    The channel posts a call and its result together - on 2026-12-02 it
+    published a call and its TP1 announcement inside the same second, twice.
+    The message is only *received* a few seconds later, so the call's receive
+    stamp was later than the announcement's posted time. The match window was
+    expressed in receive stamps and bounded by the announcement's posted time,
+    which made the call invisible to its own announcement: it never resolved,
+    and the gate counted it as a call whose result was never known.
+    """
+    now = datetime.now(timezone.utc)
+    ledger = SQLiteIntentLedger(tmp_path / "l.sqlite")
+    observer = ShadowObserver(ledger)
+
+    # The call is published at T and received at T+7s. The announcement is
+    # published at T+5s - inside that gap - and reaches us after it.
+    posted = now - timedelta(seconds=30)
+    received = now - timedelta(seconds=23)
+    call = MessageEnvelope("@source", 401, 0, posted, received, CALL)
+    result = evaluate_message(call, instrument=INSTRUMENT, risk=RISK,
+                              quote=MarketQuote(3911.4, 3911.6, received))
+    assert result.status == STATUS_PAPER_INTENT
+    ledger.claim(call, result)
+    observer.observe(result, call)
+
+    announced = posted + timedelta(seconds=5)
+    text = "Tp 1 hit, +50 pip"
+    envelope_ = MessageEnvelope("@source", 402, 0, announced, announced, text)
+    announcement = evaluate_message(envelope_, instrument=INSTRUMENT, risk=RISK)
+    ledger.claim(envelope_, announcement)
+    observer.observe(announcement, envelope_)
+
+    shadow = ledger.get_shadow(result.event_key)
+    assert shadow is not None and shadow["resolved"] is True, \
+        "the call must resolve against an announcement posted before it arrived"
+
+
+def test_a_credited_call_does_not_absorb_a_newer_calls_exit_sequence(tmp_path):
+    """Two calls with identical geometry must not steal each other's exits.
+
+    The trader publishes round distances, so 60/110/160 pips is a common
+    shape and two different calls can carry exactly the same fingerprint.
+    On 2026-12-02 the older call took the newer one's whole TP1-to-TP3
+    sequence and was credited with a TP3 it may never have reached, while the
+    newer call never resolved at all.
+    """
+    now = datetime.now(timezone.utc)
+    ledger = SQLiteIntentLedger(tmp_path / "l.sqlite")
+    observer = ShadowObserver(ledger)
+
+    older_at = now - timedelta(hours=14)
+    newer_at = now - timedelta(minutes=30)
+    keys = []
+    for index, at in enumerate((older_at, newer_at)):
+        message = MessageEnvelope("@source", 500 + index, 0, at, at, CALL)
+        result = evaluate_message(message, instrument=INSTRUMENT, risk=RISK,
+                                  quote=MarketQuote(3911.4, 3911.6, at))
+        ledger.claim(message, result)
+        observer.observe(result, message)
+        keys.append(result.event_key)
+
+    def announce(mid: int, text: str, at: datetime):
+        envelope_ = MessageEnvelope("@source", mid, 0, at, at, text)
+        announcement = evaluate_message(envelope_, instrument=INSTRUMENT, risk=RISK)
+        ledger.claim(envelope_, announcement)
+        observer.observe(announcement, envelope_)
+        return announcement
+
+    # The older call is credited first with its own TP1.
+    announce(510, "Tp 1 hit, +50 pip", older_at + timedelta(hours=1))
+    assert ledger.get_shadow(keys[0])["resolved"] is True
+
+    # The newer call then runs its own full sequence.
+    announce(511, "Tp 1 hit, +50 pip", newer_at + timedelta(minutes=5))
+    announce(512, "Tp 2 hit, +100 pip", newer_at + timedelta(minutes=10))
+    announce(513, "Tp 3 hit, +150 pip", newer_at + timedelta(minutes=15))
+
+    newer = ledger.get_shadow(keys[1])
+    assert newer["resolved"] is True
+    assert newer["announced_leg"] == 3, \
+        "the newer call must keep its own three legs"
+    older = ledger.get_shadow(keys[0])
+    assert older["announced_leg"] == 1, \
+        "the older call must not absorb a sequence that was not its own"
+
+
+def test_the_banked_split_is_a_half_and_leaves_the_rest_at_breakeven(tmp_path):
+    """The split has to be one the bot can actually place.
+
+    At 0.02 lots the only achievable split is 0.01 and 0.01, and 0.01 cannot
+    be divided again - a third per target is not a position anyone can hold.
+    The half that stays on is worth what the announcement says it is worth
+    when the trader reached the last target, and nothing when he did not,
+    because a breakeven stop closes it flat.
+    """
+    now = datetime.now(timezone.utc)
+    ledger = SQLiteIntentLedger(tmp_path / "l.sqlite")
+    observer = ShadowObserver(ledger)
+
+    message = envelope(CALL, 601, now)
+    result = evaluate_message(message, instrument=INSTRUMENT, risk=RISK,
+                              quote=MarketQuote(3911.4, 3911.6, now))
+    ledger.claim(message, result)
+    observer.observe(result, message)
+
+    text = "Tp 2 hit, +100 pip"
+    announcement = evaluate_message(envelope(text, 602, now + timedelta(minutes=5)),
+                                    instrument=INSTRUMENT, risk=RISK)
+    ledger.claim(envelope(text, 602, now + timedelta(minutes=5)), announcement)
+    updated = observer.observe(announcement,
+                                envelope(text, 602, now + timedelta(minutes=5)))
+
+    scenarios = updated["scenarios"]
+    assert updated["trader_reached_final"] is False
+
+    # R at the first target, computed from the record the observer stored.
+    fill = float(updated["our_fill"])
+    risk = float(updated["risk_points"])
+    first_target = float(updated["targets"][0])
+    direction = 1.0 if updated["side"] == "buy" else -1.0
+    first_r = (first_target - fill) * direction / risk
+
+    # The remainder never reached the last target, so it is left flat at
+    # breakeven and only the banked half is earned.
+    assert scenarios["bank_tp1_breakeven_r"] == pytest.approx(0.5 * first_r, abs=1e-4)
+
+    # A third of the first target is what the old formula banked, which is not
+    # a position the bot can hold at 0.02 lots.
+    assert scenarios["bank_tp1_breakeven_r"] > first_r / 3.0

@@ -125,7 +125,7 @@ class ShadowObserver:
             self.log(f"shadow announcement lookup failed: {type(exc).__name__}: {exc}")
             return None
 
-        best: tuple[float, str, dict[str, Any], dict[str, Any]] | None = None
+        best: tuple[tuple, str, dict[str, Any], dict[str, Any]] | None = None
         for row in rows:
             shadow = row.get("shadow") or {}
             if not shadow.get("targets"):
@@ -151,9 +151,42 @@ class ShadowObserver:
             # on a resolved call is a repeat and is ignored.
             if shadow.get("resolved") and last <= int(shadow.get("announced_leg") or 0):
                 continue
-            if best is None or (difference, -(now - posted_at).total_seconds()) < best[0]:
-                best = ((difference, -(now - posted_at).total_seconds()),
-                        str(row.get("event_key")), shadow, row)
+            # The engine matches an announcement only against trades that are
+            # still open, and breaks a tie by taking the oldest of them. Shadow
+            # has to agree with that where the two answer the same question, or
+            # the measurement describes a bot that does not exist.
+            #
+            # The engine's open set is the key. A trade that already reached a
+            # target is closed, so a later announcement cannot land on it.
+            # Shadow asks a different question in each tier, and so needs a
+            # different tie-break in each:
+            #
+            #   waiting calls - the trader's trade may still be open, so this
+            #     is the engine's question. Closest distance, then the oldest,
+            #     exactly as the copier does.
+            #
+            #   credited calls - the trader's trade has already been seen to
+            #     reach a leg, and this announcement extends that same trade's
+            #     history to a higher leg. The trade the trader is talking
+            #     about is the one running now, so the most recent credited
+            #     call wins. There is no engine counterpart for this tier: the
+            #     copier's own trade is closed at TP1 and never follows a leg
+            #     further, so nothing here constrains it.
+            #
+            # Without the split, two calls published with the same distances
+            # (60/110/160 is a common shape) match an announcement equally
+            # well and the older one wins every leg. One call then absorbs
+            # another's whole exit sequence and reports a TP3 it may never have
+            # reached, while the newer call never resolves at all. On
+            # 2026-12-02 that is exactly what happened to calls 19558 and
+            # 19577.
+            age = max(0.0, (now - posted_at).total_seconds())
+            if shadow.get("resolved"):
+                key = (1, difference, age)
+            else:
+                key = (0, difference, -age)
+            if best is None or key < best[0]:
+                best = (key, str(row.get("event_key")), shadow, row)
 
         if best is None:
             return None
@@ -182,11 +215,22 @@ class ShadowObserver:
 
         announced_target = targets[last - 1]
         trader_r = _r_for(announced_target, fill, side, risk)
-        # Current policy holds everything until the broker's final target.
+        # What the FINAL target would be worth if it were reached. This is a
+        # ceiling, not an outcome: shadow sees announcements, never the path
+        # between them, so it cannot know how many calls would have survived
+        # the pullback that takes out a stop sitting on the first target.
+        # Measured against real bars, a stop on the first target turns the
+        # trader's 36% final-target rate into 6% (docs/32). Reading this
+        # number as "the policy earns this much" is wrong by a wide margin.
         hold_r = _r_for(targets[-1], fill, side, risk)
-        # Bank the first target's share, then take the rest off at breakeven.
-        share = 1.0 / len(targets)
-        tp1_r = share * _r_for(targets[0], fill, side, risk)
+        # Bank half at the first target and let the rest run. The split is a
+        # half, not a share per target: at 0.02 lots the only achievable split
+        # is 0.01 and 0.01, and 0.01 cannot be divided again. The remainder
+        # keeps what the announcement says it is worth, and is taken at
+        # breakeven (nothing) when the trader never reached the last target.
+        tp1_r = _r_for(targets[0], fill, side, risk)
+        remainder_r = _r_for(targets[-1], fill, side, risk) if last == len(targets) else 0.0
+        split_r = 0.5 * tp1_r + 0.5 * remainder_r
         announced_r = (pips / PIPS_PER_POINT) / abs(stop - published) if stop != published else 0.0
 
         updated.update({
@@ -197,15 +241,20 @@ class ShadowObserver:
             "announced_leg": last,
             "announced_pips": pips,
             "announced_r": round(announced_r, 4),
+            "trader_reached_final": last == len(targets),
             "scenarios": {
-                # (a) what the engine does now: hold everything for the broker's
-                # final target - the policy's intended outcome, not a path
-                # simulation of the stops in between
+                # (a) what the final target is WORTH - a ceiling, not an
+                # outcome. Shadow sees announcements, not the path between
+                # them, so it cannot say how many calls a stop on the first
+                # target would have taken out. See docs/32 for the measured
+                # comparison.
                 "hold_to_final_r": round(hold_r, 4),
-                # (b) what copying his announced exits would have made
+                # (b) what copying his announced exits would have made. This
+                # is the one figure grounded in what actually happened.
                 "trader_exits_r": round(trader_r, 4),
-                # (c) bank the first target, move the rest to breakeven
-                "bank_tp1_breakeven_r": round(tp1_r, 4),
+                # (c) bank half at the first target, let the other half run
+                # to the last target or out at breakeven.
+                "bank_tp1_breakeven_r": round(split_r, 4),
             },
         })
         return updated
@@ -255,8 +304,24 @@ def shadow_summary(ledger: Any, *, days: int = 7,
         "hold_to_final_r": scenario("hold_to_final_r"),
         "trader_exits_r": ours,
         "bank_tp1_breakeven_r": scenario("bank_tp1_breakeven_r"),
+        "trader_reached_final_rate": round(
+            sum(1 for item in resolved if item.get("trader_reached_final"))
+            / len(resolved), 4) if resolved else 0.0,
         "capture_ratio": ratio,
         "decision": verdict,
+        # Stated so that nobody reads a ranking into the three scenario
+        # figures. Only trader_exits_r is grounded in what happened.
+        "scenario_basis": (
+            "trader_exits_r is what his announced exit was worth at our fill "
+            "and our risk. hold_to_final_r is what the final target would be "
+            "worth if every call reached it - a ceiling, not an outcome. "
+            "bank_tp1_breakeven_r banks half at the first target and leaves "
+            "the other half to the last target or to breakeven. None of the "
+            "three is a path simulation: shadow sees announcements, not the "
+            "price path between them. Which exit policy is actually worth "
+            "what is measured against real bars in docs/32."
+        ),
+        "policy_ranking_supported": False,
         "decision_rule": {
             "min_resolved_calls": DECISION_MIN_CALLS,
             "go_live_at_or_above": DECISION_GO_LIVE,
