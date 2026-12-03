@@ -45,3 +45,8 @@ desktop.ini
 
 # pytest scratch dirs (sandbox blocks bulk delete)
 .pytest_tmp*/
+
+# Telegram relogin scratch (holds a phone number and a pending code hash)
+.relogin_state.json
+.relogin_session.txt
+relogin_session*
