@@ -97,7 +97,9 @@ def test_healthz_is_public_and_reports_the_listener_state(live):
     # the intake's state, but nothing about the channel, the account or the store
     assert set(body) == {"status", "uptime_s", "time", "listener"}
     assert set(body["listener"]) == {"expected", "healthy", "phase",
-                                     "heartbeat_age_s", "reason"}
+                                     "heartbeat_age_s", "reason",
+                                     "last_success_at", "delivered_push",
+                                     "delivered_poll"}
     assert "@source" not in json.dumps(body)
 
 
@@ -1161,3 +1163,167 @@ def test_the_startup_report_names_a_resolved_account_by_its_number(
 
     send_startup_report(service, Recorder(), lambda _line: None)
     assert "account 2346225" in sent[0]
+
+
+# --------------------------------------------------------------------------
+# batch 1: health has to mean "receiving", not "ticking"
+# --------------------------------------------------------------------------
+
+def _beat_with(tmp_path, **fields):
+    beat = tmp_path / "hb.json"
+    payload = {"phase": "listening", "beat_at": datetime.now(timezone.utc).isoformat()}
+    payload.update(fields)
+    beat.write_text(json.dumps(payload), encoding="utf-8")
+    return beat
+
+
+def test_healthz_is_503_when_nothing_has_been_fetched(tmp_path):
+    """A ticking loop that never receives is the outage, not the fix.
+
+    Measured on a client that connected and then failed every poll: the old
+    rule answered healthy=True with zero messages received.
+    """
+    ledger = SQLiteIntentLedger(tmp_path / "l.sqlite")
+    stale = (datetime.now(timezone.utc) - __import__("datetime").timedelta(minutes=30))
+    beat = _beat_with(tmp_path, last_success_at=stale.isoformat())
+    service = MirrorService(ledger, token=TOKEN, heartbeat_path=beat,
+                             listener_expected=True)
+    service.started_at = time.time() - 1000
+
+    status, body = service.route("/healthz", {})
+
+    assert status == 503
+    assert body["listener"]["healthy"] is False
+    assert "no successful fetch" in body["listener"]["reason"]
+
+
+def test_healthz_is_ok_when_a_fetch_completed_recently(tmp_path):
+    ledger = SQLiteIntentLedger(tmp_path / "l.sqlite")
+    beat = _beat_with(
+        tmp_path, last_success_at=datetime.now(timezone.utc).isoformat(),
+        delivered_push=0, delivered_poll=3)
+    service = MirrorService(ledger, token=TOKEN, heartbeat_path=beat,
+                             listener_expected=True)
+    service.started_at = time.time() - 1000
+
+    status, body = service.route("/healthz", {})
+
+    assert status == 200
+    assert body["listener"]["reason"] == "listener is listening"
+
+
+def test_a_quiet_channel_is_not_an_outage(tmp_path):
+    """No messages is not the same as no connection.
+
+    A weekend with no calls still completes fetches, and the intake has to stay
+    green through it - an alarm that fires every quiet night is an alarm that
+    gets ignored.
+    """
+    ledger = SQLiteIntentLedger(tmp_path / "l.sqlite")
+    beat = _beat_with(
+        tmp_path, last_success_at=datetime.now(timezone.utc).isoformat(),
+        delivered_push=0, delivered_poll=12, events=0)
+    service = MirrorService(ledger, token=TOKEN, heartbeat_path=beat,
+                             listener_expected=True)
+    service.started_at = time.time() - 1000
+
+    status, body = service.route("/healthz", {})
+
+    assert status == 200, "a quiet channel was reported as an outage"
+    assert body["listener"]["delivered_poll"] == 12
+
+
+def test_healthz_is_503_when_no_fetch_ever_succeeded(tmp_path):
+    """Past the startup grace, "no stamp at all" is a failure, not a start."""
+    ledger = SQLiteIntentLedger(tmp_path / "l.sqlite")
+    beat = _beat_with(tmp_path)          # listening, but no last_success_at
+    service = MirrorService(ledger, token=TOKEN, heartbeat_path=beat,
+                             listener_expected=True)
+    service.started_at = time.time() - 1000
+
+    status, body = service.route("/healthz", {})
+
+    assert status == 503
+    assert "no fetch has succeeded" in body["listener"]["reason"]
+
+
+# --------------------------------------------------------------------------
+# batch 1: health has to mean "receiving", not "ticking"
+# --------------------------------------------------------------------------
+
+def _beat_with(tmp_path, **fields):
+    beat = tmp_path / "hb.json"
+    payload = {"phase": "listening", "beat_at": datetime.now(timezone.utc).isoformat()}
+    payload.update(fields)
+    beat.write_text(json.dumps(payload), encoding="utf-8")
+    return beat
+
+
+def test_healthz_is_503_when_nothing_has_been_fetched(tmp_path):
+    """A ticking loop that never receives is the outage, not the fix.
+
+    Measured on a client that connected and then failed every poll: the old
+    rule answered healthy=True with zero messages received.
+    """
+    ledger = SQLiteIntentLedger(tmp_path / "l.sqlite")
+    stale = (datetime.now(timezone.utc) - __import__("datetime").timedelta(minutes=30))
+    beat = _beat_with(tmp_path, last_success_at=stale.isoformat())
+    service = MirrorService(ledger, token=TOKEN, heartbeat_path=beat,
+                             listener_expected=True)
+    service.started_at = time.time() - 1000
+
+    status, body = service.route("/healthz", {})
+
+    assert status == 503
+    assert body["listener"]["healthy"] is False
+    assert "no successful fetch" in body["listener"]["reason"]
+
+
+def test_healthz_is_ok_when_a_fetch_completed_recently(tmp_path):
+    ledger = SQLiteIntentLedger(tmp_path / "l.sqlite")
+    beat = _beat_with(
+        tmp_path, last_success_at=datetime.now(timezone.utc).isoformat(),
+        delivered_push=0, delivered_poll=3)
+    service = MirrorService(ledger, token=TOKEN, heartbeat_path=beat,
+                             listener_expected=True)
+    service.started_at = time.time() - 1000
+
+    status, body = service.route("/healthz", {})
+
+    assert status == 200
+    assert body["listener"]["reason"] == "listener is listening"
+
+
+def test_a_quiet_channel_is_not_an_outage(tmp_path):
+    """No messages is not the same as no connection.
+
+    A weekend with no calls still completes fetches, and the intake has to stay
+    green through it - an alarm that fires every quiet night is an alarm that
+    gets ignored.
+    """
+    ledger = SQLiteIntentLedger(tmp_path / "l.sqlite")
+    beat = _beat_with(
+        tmp_path, last_success_at=datetime.now(timezone.utc).isoformat(),
+        delivered_push=0, delivered_poll=12, events=0)
+    service = MirrorService(ledger, token=TOKEN, heartbeat_path=beat,
+                             listener_expected=True)
+    service.started_at = time.time() - 1000
+
+    status, body = service.route("/healthz", {})
+
+    assert status == 200, "a quiet channel was reported as an outage"
+    assert body["listener"]["delivered_poll"] == 12
+
+
+def test_healthz_is_503_when_no_fetch_ever_succeeded(tmp_path):
+    """Past the startup grace, "no stamp at all" is a failure, not a start."""
+    ledger = SQLiteIntentLedger(tmp_path / "l.sqlite")
+    beat = _beat_with(tmp_path)          # listening, but no last_success_at
+    service = MirrorService(ledger, token=TOKEN, heartbeat_path=beat,
+                             listener_expected=True)
+    service.started_at = time.time() - 1000
+
+    status, body = service.route("/healthz", {})
+
+    assert status == 503
+    assert "no fetch has succeeded" in body["listener"]["reason"]

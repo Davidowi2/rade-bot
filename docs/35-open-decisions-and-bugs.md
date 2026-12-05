@@ -1,0 +1,472 @@
+# Open decisions, remaining bugs, and proposed solutions
+
+Written 2026-12-05, after `4dceec3`. Nothing here has been implemented. This is
+the list of things that need a human decision, the defects I know about and have
+not fixed, and what I would do about each.
+
+State at time of writing: `phase=listening`, `healthy=true`, heartbeat 11.6 s,
+17 reconnects, equity 4,877.24, **paused**. `MIRROR_CATCHUP_EVERY_S=15`,
+`MIRROR_MANAGE_EVERY_S=5`.
+
+---
+
+## Part 1 — Decisions that need you
+
+### D1. The entry rule when the first target has already printed
+
+Agreed in principle: do not enter a call whose first target is already behind
+the market. The decision is **what the rule is**, because three different rules
+are defensible and they behave very differently.
+
+| rule | blocks | keeps |
+|---|---|---|
+| A. skip if the channel announced TP1 at or before we act | the 21.8 % of calls posted with TP1 in the same second | calls where TP1 printed a few seconds later |
+| B. skip if the market is already past TP1 when we price the order | the same calls plus any call that drifted while we were late | nothing else |
+| C. skip if the **remaining reward from the fill** is less than the risk from the fill | any call where slippage has eaten the trade, regardless of which target printed | calls that are past TP1 but still have a sane payoff |
+
+**A and B are proxies. C is the thing itself.** The evidence for that is in the
+two trades we just dissected:
+
+| | `19592` | `19617` |
+|---|---|---|
+| published plan | 3642 / SL 3632 / TP3 3660 | 3655 / SL 3645 / TP3 3670 |
+| reward:risk at the published entry | 1.80 | **1.50** |
+| our fill | 3649.90 | 3662.91 |
+| remaining reward from the fill | 10.10 | 7.09 |
+| risk from the fill to the stop | 17.90 | 17.91 |
+| **reward:risk from the fill** | **0.56** | **0.40** |
+
+The channel's measured TP3 rate is **36.3 %**, and its stop-before-TP1 rate is
+32.2 %. Under `hold_to_final` a call that reaches TP1 but not TP3 ends at
+breakeven, so the break-even reward:risk is `0.322 / 0.363 = 0.89`. Both of our
+fills were far below it: **0.56 and 0.40.** They were not unlucky; they were
+priced to lose.
+
+And the uncomfortable part: at its *published* entry `19617` had r = 1.50, which
+clears 0.89 — so it was a thin but valid call before the bot touched it, and our
+entry is what destroyed it. The destruction happened in the fill, not in the
+channel.
+
+**My proposal: C, with a threshold of 0.9 — not 2.0.** The first version of this
+document said 2.0, and the measurement in `scripts/measure_rr_gate.py` shows
+that was wrong by a wide margin. See "D1 measured" below. Refuse any entry whose
+remaining reward to the final target is less than **0.9×** the risk from the
+fill. It needs no latency assumption, no threshold on seconds, and no trust in
+any stored study — it is computed from the quote, the stop and the final target
+at the moment of entry.
+
+The "be careful" you flagged is real and has three traps:
+
+1. **Do not read "TP1 hit" from the last announcement.** A TP1 message for call
+   *N* can arrive while call *N+1* is being posted. Rule A implemented naively
+   blocks the new call. Any rule based on announcements has to be bound to the
+   message id of its own call, not to "the most recent exit".
+2. **Do not use TP1 as the reward side.** Under `hold_to_final` the first
+   target is not an exit, so a plan that looks finished at TP1 still has TP2 and
+   TP3 ahead. Measuring reward to TP1 would block trades that are fine.
+3. **Do not apply it to the fill that is already past the final target.** That
+   case is already handled by `_fill_beyond_final_target`, and the two rules
+   must not both fire and produce two different stories.
+
+### D1 measured — what the gate actually costs
+
+`scripts/measure_rr_gate.py`, run against the live ledger: 55 calls with a full
+ladder, and 9 of our own fills.
+
+**The channel's published reward:risk is lower than this document first assumed.**
+Median **1.78**, mean 2.30, minimum 1.10. 60 % of calls sit between 1.5 and 2.0.
+
+The 2.25R quoted earlier was `median TP3 / median stop` — a ratio of medians,
+not a median of ratios. On this sample the mean ratio is 2.30, which agrees with
+it, while the median ratio is 1.78, because a handful of wide-stop calls pull the
+mean up. The median is the honest number for "what does a typical call pay", and
+it is 1.78, not 2.25.
+
+That matters because a 2.0 threshold is not an entry guard at all — it rejects
+the channel's median plan outright. On a perfect fill it would refuse **69.1 %**
+of calls, permanently. It was the wrong number, produced by modelling the trade
+as a binary win-or-lose, which ignores the bucket that decides everything here:
+a call that reaches TP1 but not TP3 ends at breakeven, not at −1R.
+
+With the stop parked at breakeven after TP1, the outcomes are:
+
+| outcome | share | result |
+|---|---|---|
+| reaches TP3 | 36.3 % | +r |
+| stops before TP1 | 32.2 % | −1R |
+| reaches TP1, not TP3 | 31.5 % | 0R |
+
+So the break-even reward:risk is `p_loss / p3 = 0.322 / 0.363 = 0.89`. Any fill
+with r ≥ 0.9 is positive expectancy; below that it is not. That is where 0.9
+comes from, and it is a much humbler number than 2.0.
+
+**And the gate's cost is decided by latency, not by the threshold:**
+
+| threshold | perfect fill | 0.05R slip | 0.20R slip | 0.61R slip (today's median) | 1.16R (today's worst) |
+|---|---|---|---|---|---|
+| 0.75 | 0.0 % | 0.0 % | 0.0 % | 65.5 % | 81.8 % |
+| **0.90** | **0.0 %** | **0.0 %** | **3.6 %** | **70.9 %** | **85.5 %** |
+| 1.25 | 3.6 % | 5.5 % | 47.3 % | 81.8 % | 85.5 % |
+| 2.00 | 69.1 % | 74.5 % | 80.0 % | 85.5 % | 96.4 % |
+
+Out of ten: **0 missed with a good fill, 7.1 missed at today's median fill.**
+
+Our own nine fills carry a median adverse slippage of **+0.61R** and a worst of
+**+1.16R**, and **4 of the 9 filled at or past TP1**. That is the whole story:
+the bot is entering half a trade late, and the gate is doing nothing but
+noticing.
+
+**Conclusion: the gate is nearly free once latency is fixed and nearly fatal
+while it is not.** It should be added *after* the delivery path is fixed, not
+before, and 0.9 is the threshold that reflects the actual payoff structure.
+
+### D2. Does the "wait for room" stop ever give up?
+
+`_wait_for_breakeven_room` holds the stop move until the market is one spread
+away from the fill. There is no deadline. If the spread stays wide — a news
+window, a thin Friday close — the stop never arms and the trade rides to the
+final target on its original stop, which is a full 1R.
+
+That is a policy question, not a bug: waiting is safe, but "safe" here means
+"unprotected as planned".
+
+**My proposal:** bound the wait at 10 minutes. If no room appears, arm the stop
+one spread *behind* the fill instead of exactly at it. It cannot be triggered by
+the spread alone, it costs a fraction of a point rather than a full R, and it is
+deterministic. If the market later moves away, tighten to exact breakeven on the
+next pass.
+
+### D3. What is the latency budget, and what is it worth paying for?
+
+The listener's delivery path is a **15-second poll**, not a push. The service
+log for `19617` says `channel lag 15761ms` — one poll cycle plus processing.
+That is the direct cause of a 7.9-point fill on a 10-point stop.
+
+Reducing it costs Telegram API calls. A `get_messages(limit=1)` every 3 s is
+20 requests a minute per channel, which is at the edge of what Telegram
+tolerates for history reads; every 2 s is likely too much.
+
+**My proposal:** 3 s as the floor, and separately test whether push works now.
+The suspected cause of push never arriving was two connections sharing one auth
+key — and the leftover `relogin_session.session` that caused exactly that was
+deleted in `d92eea6`. If push is alive, latency is ~0.2 s and the poll becomes a
+backstop rather than the delivery path. That is worth one experiment before
+tuning the poll.
+
+### D4. How hard do we push the broker?
+
+`MIRROR_MANAGE_EVERY_S=5`. Each pass reads positions, reads a quote, and reads
+open orders per trade. That traffic earned a **Cloudflare 1015** at 09:31:55 on
+2026-12-03 — and that ban is what corrupted the stop bookkeeping, not a logic
+error.
+
+Options: lengthen the cadence; read one quote per pass and share it across
+trades; skip the orders read when no stop move is pending. Each of those has a
+cost in reaction time.
+
+**My proposal:** share one quote per pass, and read attached levels only when a
+leg is actually being acted on. That removes roughly two thirds of the traffic
+without touching the 5 s cadence.
+
+### D5. Gate 2's threshold, which may be measuring the wrong thing
+
+Gate 2 reads 11 of 40 resolved calls with a 58.8 % capture ratio, against a
+70 % bar. But the matcher that produced that 58.8 % had two defects that were
+only fixed on 2026-12-04. The number is contaminated by the bug.
+
+**My proposal:** restart the count from the fixed matcher and treat everything
+before it as calibration, not evidence. Otherwise the gate will fail on a
+measurement artefact and read as a strategy problem.
+
+### D6. What watches `/healthz` now that Render does not?
+
+Moving `healthCheckPath` to `/livez` was right — a revoked Telegram key must not
+block a deploy. But it removed the only thing that restarted a dead intake, and
+a monitor on `/healthz` is now the sole reporter.
+
+The trap: an HTTP keep-alive monitor is what got the free instance suspended
+before, because it prevented the spin-down.
+
+**My proposal:** do not ping the HTTP endpoint. Write a heartbeat row to
+Supabase from inside the process and monitor *that* — a scheduled query that
+alerts when `beat_at` is older than N minutes. It survives spin-downs, it does
+not keep the instance awake, and it tests the same thing the operator cares
+about: is the intake still receiving.
+
+### D7. Resume, or fix first?
+
+Every entry right now is priced at roughly 0.4–0.6 reward-to-risk because of the
+15 s poll. That is negative expectancy at the channel's measured hit rate.
+
+**My proposal:** do not resume until D3 is resolved. The bot is safe while
+paused; it is not safe while entering at those prices.
+
+### D8. Local scripts and the deployment are different broker logins
+
+Local `.env` uses account `2509174`; Render uses `2346225`, with a different
+password. This is what produced my false "your account was deleted" finding. A
+local script that places an order would trade a different account than the bot.
+
+**My proposal:** leave the credentials alone, but make the local gateway refuse
+to place orders unless an explicit `RADE_ALLOW_LOCAL_ORDERS=1` is set. Read-only
+inspection keeps working; accidental local trading becomes impossible.
+
+---
+
+## Part 2 — Bugs found and not fixed
+
+### B1. The 15-second poll is the delivery path — **high**
+
+`MIRROR_CATCHUP_EVERY_S=15`. Push is documented in the code as unreliable in
+this deployment. So the floor on signal age is 15 s, and a 10-point stop absorbs
+8 points of that as slippage. This is the entry problem. See D3.
+
+### B2. The supervisor leaves the old thread alive — **high**
+
+`ListenerSupervisor._check` replaces `self._thread` and starts a new one. It
+cannot kill the old one, and Python gives no way to. If the wedged thread wakes
+— which is exactly what happens when a socket finally answers — two runtimes
+are alive at once, and both were handed **the same `MirrorListener` object** by
+`start_listener_thread`. They then share `on_new`, the cursor and the
+`defer_cursor_writes` flag.
+
+The ledger suppresses duplicate `event_key`s, so the database survives. But
+notification sends are not idempotent, and the cursor can be written by a
+zombie.
+
+### B3. Supervisor restarts have no backoff — **medium**
+
+If `client_factory()` or `connect()` hangs, every 180 s the watchdog starts
+another thread with another client and another event loop, for ever. There is no
+cap and no delay growth. A network outage becomes a thread and socket leak.
+
+### B4. A rate-limit ban is retried straight into — **medium**
+
+The gateway retries reads with `READ_BACKOFF_S = 0.8` linear backoff. A
+Cloudflare 1015 is a *time-based ban*, not a transient error: retrying into it
+keeps it alive. There is no 1015 or 429 branch, no cooldown, and no circuit
+breaker that stops the management loop while banned.
+
+### B5. The stop buffer uses the instantaneous spread — **medium, and mine**
+
+`_stop_buffer` reads `quote.ask - quote.bid` at that instant. During a news
+spike the required room balloons and the stop waits unnecessarily; in a
+momentarily tight book it arms a stop that the normal spread will hit. The
+buffer should be a robust estimate (rolling median over recent quotes, or a
+configured floor), not one sample.
+
+### B6. A beat from a dead worker can satisfy the watchdog — **low**
+
+`_beat_age` only rejects beats older than the current worker's start. A zombie
+worker that wakes and writes one beat makes the *new* worker look healthy. Low
+impact, but it is the same zombie as B2.
+
+### B7. "Waiting for room" costs a quote every 5 s — **low**
+
+The leg is retried on every management pass, and each retry re-prices the
+market. It feeds B4 directly.
+
+### B8. Latent dependency pin — **low, unverified**
+
+`tradelocker==0.56.2` pins `python-dotenv==1.0.0` while `pydantic-settings>=2.16`
+wants a newer one, and pandas/numpy are still installed though the comment that
+claimed otherwise was corrected. It has not broken a build. It will break one
+during a routine dependency bump.
+
+### B9. Gate 2's capture number is not trustworthy yet — **measurement**
+
+Not a code bug: the 58.8 % was produced by the matcher that was fixed on
+2026-12-04. See D5.
+
+### B10. One failed fetch at boot kills the listener — **high**
+
+`Runtime.run` calls `await self.gap_fill()` **outside** any try/except
+(`src/rade/observer/listener.py:714`). A single transient Telegram error at
+startup propagates out of `run()`, the thread exits, and the supervisor starts a
+replacement 180 s later — which fails the same way. With B3's missing backoff
+that is an indefinite restart loop, each cycle logging one line.
+
+Found while building the B6 probe: the first attempt at it produced exactly this
+traceback, with the connection up and authorised.
+
+---
+
+## Part 2b — B6, B7, B8, decided on evidence
+
+The earlier list graded B6 and B7 "low" and B8 "unverified". That grading was
+wrong for B6 and lazy for the other two. `scripts/probe_b6_b7.py` settles them.
+
+### B6 — **confirmed, and worse than graded. Fix.**
+
+The probe connects, authorises, fails every poll, and receives nothing. After
+35 s the state is:
+
+```
+heartbeat phase      : listening
+heartbeat age        : 4.3s (fresh)
+events received      : 0
+errors recorded      : ['poll: ConnectionError: ...', 'poll: ConnectionError: ...',
+                        'poll: ConnectionError: ...']
+service health rule  : healthy=True (listener is listening)
+```
+
+`/healthz` is green with **zero messages received and three consecutive poll
+failures**. The health rule tests that the loop is ticking, not that anything is
+arriving — and a loop that ticks while every fetch fails is indistinguishable
+from a healthy one.
+
+This is the same blind spot as the 17-hour outage, with a different cause. The
+fix is not "watch harder": the heartbeat must carry **the time of the last
+successful fetch**, and health must fail when that is older than a budget the
+operator sets. A ticking loop proves the thread is scheduled, nothing more.
+
+### B7 — **dismissed as a standalone bug. Folded into D4.**
+
+Measured cost of one management pass for a trade whose stop is waiting:
+
+```
+positions  1.2/pass   quote 1.1/pass   orders 0.3/pass   spec 0.2/pass
+TOTAL      3.1/pass  = 0.62 broker calls per second at a 5 s cadence
+```
+
+The waiting leg is not the driver — `quote` and `positions` are called on every
+pass whether a leg is waiting or not. There is nothing here that a
+waiting-specific fix would recover. The traffic belongs to D4.
+
+### B8 — **confirmed real, low impact. Fix eventually.**
+
+`tradelocker 0.56.2` requires `python-dotenv==1.0.0`. `pydantic-settings 2.16.4`
+requires `python-dotenv>=1.2.2`. Those cannot both hold, and the project asks
+for both (`requirements-mirror.txt`: `pydantic-settings>=2.2`,
+`tradelocker>=0.56,<0.57`).
+
+A dry-run resolve shows what pip does about it:
+
+```
+INFO: pip is looking at multiple versions of pydantic-settings ...
+Downloading pydantic_settings-2.16.3 ... 2.16.2 ... 2.16.1 ... 2.16.0 ... 2.15.0
+Would install ... pydantic-settings-2.15.0 ... python-dotenv-1.0.0 ...
+```
+
+So the build works by backtracking one minor version and silently installing an
+older library than the range asks for. Nothing is broken today. The cost is a
+slow resolve and a dependency graph that is decided by backtracking rather than
+by intent — and the next `python-dotenv` bump breaks the build outright.
+
+The honest fix is to stop expressing a range the resolver cannot honour: pin
+`pydantic-settings` at the version that actually installs, with a comment saying
+why, or drop it if `BaseSettings` is not load-bearing.
+
+---
+
+## Part 3 — What I would do, in order
+
+1. **Test whether push delivers now** (one experiment, no code change). The
+   duplicate session that was the suspected cause is gone. If push works, the
+   entry problem largely dissolves and D1 becomes a backstop.
+2. **Set `MIRROR_CATCHUP_EVERY_S=3`** regardless. It is a config change and it
+   removes 12 of the 15 seconds.
+3. **Make health mean "receiving", not "ticking" (B6).** Add
+   `last_success_at` to the heartbeat and fail health when it is stale. Until
+   this exists, every other fix is unmonitored.
+4. **Wrap the boot fetch (B10)** so one transient error does not kill the
+   listener, and add the restart backoff (B3) so a failure loop cannot spin.
+5. **Add the reward:risk gate (D1 rule C, threshold 0.9)** at pre-trade, and
+   re-check it against the fill. Log the refusal with the numbers, so the
+   decision is auditable rather than mysterious. Do this *after* step 2 — at
+   today's latency it would refuse seven calls in ten.
+6. **Fix B2 with a generation token.** Each spawn gets a generation number; a
+   runtime whose generation is superseded stops processing and stops writing.
+   This is the only way to neutralise a thread you cannot kill.
+7. **Fix B4** — a 1015 branch that sleeps a cooldown and skips the pass instead
+   of retrying into the ban, plus one shared quote per pass (B7's traffic).
+8. **Bound the stop wait (D2)** at 10 minutes, then arm one spread behind the
+   fill.
+9. **Move monitoring to a Supabase heartbeat row (D6)**, and leave `/healthz`
+   for humans.
+10. **Restart the Gate 2 count (D5)** only after all of the above is live, so
+    the measurement is of the system that will actually run.
+11. **Pin `pydantic-settings` honestly (B8)** at the next dependency touch. It
+    is not urgent and it is not imaginary.
+
+---
+
+## Part 4 — Delivery plan: two batches
+
+The split is by **risk to trading behaviour**, not by file. Batch 1 changes what
+the bot *knows*; batch 2 changes what the bot *does*. Nothing in batch 1 can
+alter a trade decision, so it can ship while the bot is paused without any
+question about whether it moved a fill.
+
+### Batch 1 — make the intake observable and survivable
+
+| item | file | method | proof |
+|---|---|---|---|
+| **B6** health means "receiving" | `listener.py`, `service.py` | heartbeat gains `last_success_at` and `last_success_message_id`, written on every successful fetch (an empty fetch counts — a quiet channel is not a broken one). `_listener_health` fails when that stamp is older than `MIRROR_INTAKE_MAX_AGE_S` (default 300). | deaf client goes unhealthy after the budget; healthy client stays green; quiet-but-connected channel stays green |
+| **B10** boot fetch cannot kill the listener | `listener.py:714` | wrap the first `gap_fill()` in try/except: log it, mark the run degraded, and fall into the loop so the poll retries from the persisted cursor. Clear the flag on the first successful poll. | first fetch raises → runtime reaches `listening` instead of raising; health reads degraded until a poll succeeds |
+| **B3** restart backoff | `listener.py` supervisor | `delay = min(60, 5 × 2^(n−1))`; `_consecutive_restarts` resets after 10 minutes of healthy beats. | repeated exits are spaced, not immediate; a healthy worker is never restarted |
+| **B2** superseded workers go quiet | `listener.py` | `MirrorListener` carries a generation counter; each spawn increments it; `on_new`/`on_edit` return a `superseded` disposition without touching the ledger or the cursor when their generation is stale. | two runtimes, the older one fed a message → nothing written, nothing notified; the newer one processes it once |
+
+Why together: B3 and B2 are the same failure from two sides. Backoff without a
+generation token means more restarts and therefore more zombies; a generation
+token without backoff means one zombie instead of a stream of them.
+
+**Batch 1 acceptance:** suite green, deployed, `/healthz` shows
+`last_success_at` advancing, and a deliberately broken fetch on a local run turns
+health red within the budget. No trading code touched.
+
+#### Batch 1 — built, and what actually shipped
+
+Written on 2026-12-05, bot paused. Suite: **728 passed** (718 before, 10 new).
+Ten new tests, and each was checked against the old code with `git stash` where
+the behaviour could be isolated.
+
+| item | what is in the tree | tests |
+|---|---|---|
+| **B6** | `Runtime.last_success_at` is stamped by `note_delivery()`, called from a completed `gap_fill()` (empty fetch included) and from a push delivery. `heartbeat()` writes `last_success_at`, `intake_age_s`, `delivered_push`, `delivered_poll`, `generation`. `_listener_health` fails on a missing stamp past startup grace, or a stamp older than `MIRROR_INTAKE_MAX_AGE_S` (300). `/healthz` now exposes those three fields so the claim is checkable from outside. | `test_healthz_is_503_when_nothing_has_been_fetched`, `test_healthz_is_ok_when_a_fetch_completed_recently`, `test_a_quiet_channel_is_not_an_outage`, `test_healthz_is_503_when_no_fetch_ever_succeeded`, `test_a_completed_fetch_counts_as_a_delivery_even_with_no_messages`, `test_the_poll_and_the_push_path_are_counted_separately` |
+| **B10** | The boot `gap_fill()` is wrapped. A failure logs, sets `reconnect_failed`, and falls into the loop; the poll retries from the persisted cursor and the first success clears the flag and logs `intake recovered`. | `test_a_failed_first_fetch_does_not_end_the_run` |
+| **B3** | `ListenerSupervisor` spaces replacements `5, 10, 20, 40, 60, 60…` s via `_next_spawn_at`, and resets `consecutive_restarts` after 600 s of healthy beats. | `test_the_supervisor_backs_off_between_replacements` |
+| **B2** | Each spawn takes a generation number; the runtime compares it through `generation_of`. A superseded runtime returns `{"status": "superseded"}` from the handler, does not replay in `gap_fill`, does not advance the cursor, and refuses to write the heartbeat. Handlers are registered as `functools.partial` so Telethon can still remove them by identity. | `test_a_superseded_runtime_stops_processing`, `test_a_superseded_runtime_does_not_write_the_heartbeat` |
+
+Two corrections to the plan above, recorded rather than quietly dropped:
+
+- `last_success_message_id` was not added. The cursor file already records the
+  highest handled id, and a second copy in the beat is one more thing that can
+  disagree with it. `delivered_poll` answers the question the id was for.
+- `/healthz` had an existing test asserting its exact key set, guarding against
+  leaking channel data. That assertion was **widened deliberately**, not
+  deleted: the three new fields are intake counts, not content, and without them
+  batch 1 cannot be verified from production.
+
+Still open on batch 1: deploy, then confirm `last_success_at` advances on the
+live service.
+
+### Batch 2 — change what the bot does with a signal
+
+| item | file | method | proof |
+|---|---|---|---|
+| **D3** latency | `listener.py`, config | log `delivered_by` (`push` or `poll`) per message; deploy and watch for a few hours. Push works → keep a 60 s poll as backstop. No push → `MIRROR_CATCHUP_EVERY_S=3`. | the log shows which path delivered, and `channel lag` drops from ~15 s to the poll interval or below |
+| **D1** reward:risk gate, 0.9 | `engine.py` | pre-trade: `r = |final − quote| / |quote − stop|`; refuse below `MIRROR_MIN_ENTRY_R` naming the numbers. Re-check against the actual fill in `confirm_fill` and flag if it fell below. Reward is measured to the **final** target, never TP1. | 0.89 refuses, 0.91 passes, both sides; no double-fire with `_fill_beyond_final_target` |
+| **D2** bounded stop wait | `engine.py` | after `MIRROR_STOP_WAIT_S` (600) from the first `stop_waiting`, arm the stop one spread **behind** the fill instead of at it. | with a frozen spread the stop arms at the deadline; with room it arms immediately |
+| **B4** rate-limit branch | `gateway.py`, `engine.py` | 429 or a 1015 body raises `BrokerRateLimited`; the manager enters a cooldown (60 → 120 → 300 s) and skips passes instead of retrying into the ban. | a rate-limited broker produces one cooldown, not a retry storm |
+| **B5** robust spread | `engine.py` | rolling median of the last 20 spreads, floored at one tick, instead of the instantaneous quote. | a single spiked quote does not inflate the buffer |
+| **B7** one quote per pass | `engine.py` | fetch the quote once in `manage()` and pass it down. (3.1 calls/pass measured; this removes ~1.1 of them.) | call count per pass drops, measured with the same probe |
+| **B8** honest pin | `requirements-mirror.txt` | pin `pydantic-settings` at the version that actually installs, with the reason in a comment — or drop it if `BaseSettings` is not load-bearing. | `pip install --dry-run -r` resolves with no backtracking |
+| **D6** monitoring | new table + job | write a `service_heartbeat` row every 60 s; alert when `beat_at` is older than 5 minutes. | needs a destination for the alert before it can be built |
+
+**Batch 2 acceptance:** suite green, deployed, and one live signal observed end
+to end with the lag, the fill, the r at entry and the r at fill all in the log.
+
+### Order inside batch 2
+
+D3 first and alone — everything else in batch 2 is measured against the fill,
+and measuring against a 15-second fill is what made the first version of this
+document wrong. Then B4 + B7 (traffic, so the broker stops banning us), then D1,
+then D2 and B5, then B8, then D6.
+
+### Open inputs before batch 2 can finish
+
+1. **D3** — whether to spend a deploy on an instrumented build and watch, or go
+   straight to a 3 s poll and skip the experiment.
+2. **D6** — where an alert should land (Telegram, email, a log the operator
+   reads).

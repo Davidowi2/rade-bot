@@ -20,13 +20,14 @@ trades, and no exit policy has been approved.
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import os
 import signal
 import threading
 import time
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -72,6 +73,25 @@ DEFAULT_RPC_TIMEOUT_S = 90.0
 #: has to be before the thread is replaced.
 DEFAULT_WATCHDOG_EVERY_S = 30.0
 DEFAULT_STALE_AFTER_S = 180.0
+
+#: How long the intake may go without a **successful fetch** before it is
+#: reported unhealthy.
+#:
+#: A heartbeat proves the loop is being scheduled. It does not prove the loop is
+#: receiving anything: on 2026-12-04 the thread was wedged and the beat froze,
+#: and the opposite failure is just as quiet - the loop ticks, every poll
+#: raises, and the beat stays fresh. Measured on a client that could never
+#: deliver, the old health rule answered ``healthy=True`` with zero messages
+#: received. This budget is what separates "connected" from "ticking".
+DEFAULT_INTAKE_MAX_AGE_S = 300.0
+
+#: Restart backoff for the supervisor: 5 s, 10 s, 20 s, 40 s, then 60 s.
+#:
+#: Without it, a listener that cannot connect is replaced every
+#: ``stale_after`` seconds for ever, each attempt holding a client and an event
+#: loop. A network outage becomes a leak.
+DEFAULT_RESTART_DELAY_S = 5.0
+DEFAULT_MAX_RESTART_DELAY_S = 60.0
 
 
 def _now() -> datetime:
@@ -363,6 +383,15 @@ class Runtime:
     #: Deadline for one Telegram call. ``0`` disables the deadline, which is
     #: only useful in tests that drive the runtime by hand.
     rpc_timeout: float = DEFAULT_RPC_TIMEOUT_S
+    #: The generation this runtime belongs to, and a reader for the newest one.
+    #:
+    #: The supervisor cannot kill a wedged thread, so it starts a replacement.
+    #: Both then hold a client and both are handed the same ``MirrorListener``.
+    #: A superseded runtime must stop writing: the ledger suppresses duplicate
+    #: events, but notifications are not idempotent and the cursor is a single
+    #: file. ``generation_of`` is how it learns it is no longer current.
+    generation: int = 0
+    generation_of: Callable[[], int] | None = None
 
     def __post_init__(self) -> None:
         self.entity = None
@@ -378,6 +407,51 @@ class Runtime:
         # green through an outage.
         self.reconnect_failed = False
         self.last_reconnect_error: str | None = None
+        # The last time a fetch or a push actually *delivered*. A heartbeat
+        # alone proves the loop is scheduled, not that anything is arriving.
+        self.last_success_at: datetime | None = None
+        # Which path delivered: the D3 measurement. A push count of zero after
+        # a busy day is the proof that the poll is the only delivery path.
+        self.delivered_push = 0
+        self.delivered_poll = 0
+        self._on_new_handler: Any = None
+        self._on_edit_handler: Any = None
+
+    def is_current(self) -> bool:
+        """Whether this runtime is still the one allowed to write.
+
+        A runtime with no ``generation_of`` is always current, which keeps the
+        hand-driven tests and the single-thread path unchanged.
+        """
+        if self.generation_of is None:
+            return True
+        return self.generation_of() == self.generation
+
+    def note_delivery(self, *, push: bool) -> None:
+        self.last_success_at = _now()
+        if push:
+            self.delivered_push += 1
+        else:
+            self.delivered_poll += 1
+
+    def intake_age_s(self) -> float | None:
+        if self.last_success_at is None:
+            return None
+        return max(0.0, (_now() - self.last_success_at).total_seconds())
+
+    async def deliver(self, handler: Callable[[Any], Any], event: Any) -> dict:
+        """Run one push handler, unless this runtime has been superseded.
+
+        The wrapper is a method rather than a closure so the guard can be
+        exercised directly: a superseded runtime must not write to the ledger,
+        must not notify, and must not count a delivery it did not make.
+        """
+        if not self.is_current():
+            return {"status": "superseded"}
+        outcome = await handler(event)
+        if outcome.get("status") not in ("duplicate", "unchanged", "error"):
+            self.note_delivery(push=True)
+        return outcome
 
     def request_stop(self) -> None:
         self._stop = True
@@ -515,6 +589,11 @@ class Runtime:
         ascending order alone is not enough, because a failure still leaves a
         hole the cursor would otherwise jump over.
         """
+        if not self.is_current():
+            # A superseded runtime that woke up must not replay, must not
+            # write the cursor, and must not notify. Returning nothing is
+            # honest: this runtime has no claim on the channel any more.
+            return []
         floor = self.listener.state.last_message_id
         seen: list[int] = []
         failed: list[int] = []
@@ -575,6 +654,10 @@ class Runtime:
         if highest > floor:
             self.listener.state.advance(highest)
         self.save_cursor(self.listener.state.last_message_id)
+        # A completed fetch is a delivery even when it carried no messages: a
+        # quiet channel is not a broken one, and treating silence as failure
+        # would turn every weekend into an outage alarm.
+        self.note_delivery(push=False)
         return seen
 
     def _process_safely(self, message: Any, *, source: str,
@@ -604,6 +687,8 @@ class Runtime:
         in the database as well as in the state file.
         """
         if message_id <= 0:
+            return
+        if not self.is_current():
             return
         ledger = self.listener.ledger
         if not hasattr(ledger, "save_cursor"):
@@ -666,6 +751,12 @@ class Runtime:
     def heartbeat(self, phase: str) -> None:
         if not self.heartbeat_path:
             return
+        # A superseded runtime must not write the beat. The supervisor watches
+        # this file, so a zombie that kept beating would make its own
+        # replacement look healthy - or, worse, make the replacement's silence
+        # invisible.
+        if not self.is_current():
+            return
         now = time.time()
         if phase == "listening" and now - self._last_beat < HEARTBEAT_INTERVAL_S:
             return
@@ -685,6 +776,14 @@ class Runtime:
             "last_reconnect_error": self.last_reconnect_error,
             "catchup_every_s": self.catchup_every,
             "reconnect_every_s": self.reconnect_every,
+            # Whether the intake is *receiving*, as opposed to merely ticking.
+            "last_success_at": (self.last_success_at.isoformat()
+                                if self.last_success_at else None),
+            "intake_age_s": (round(self.intake_age_s(), 1)
+                             if self.last_success_at else None),
+            "delivered_push": self.delivered_push,
+            "delivered_poll": self.delivered_poll,
+            "generation": self.generation,
             "errors": self.errors[-3:],
         }, indent=2), encoding="utf-8")
 
@@ -696,10 +795,15 @@ class Runtime:
         await self.connect()
         self.restore_cursor()
 
+        # The handlers are wrapped so a superseded runtime stops processing.
+        # Telethon matches handlers by identity on removal, so the wrappers are
+        # kept and removed rather than the bound methods they wrap.
+        self._on_new_handler = functools.partial(self.deliver, self.listener.on_new)
+        self._on_edit_handler = functools.partial(self.deliver, self.listener.on_edit)
         self.client.add_event_handler(
-            self.listener.on_new, tl_events.NewMessage(chats=self.entity))
+            self._on_new_handler, tl_events.NewMessage(chats=self.entity))
         self.client.add_event_handler(
-            self.listener.on_edit, tl_events.MessageEdited(chats=self.entity))
+            self._on_edit_handler, tl_events.MessageEdited(chats=self.entity))
 
         # The start point is decided before the first fetch. On a fresh install
         # this is what stops the channel's history from being imported as
@@ -711,7 +815,21 @@ class Runtime:
             self.save_cursor(floor)
 
         self.log(f"connected; catch-up from id {self.listener.state.last_message_id}")
-        await self.gap_fill()
+        try:
+            await self.gap_fill()
+        except Exception as exc:
+            # One transient error here used to end the run: the exception left
+            # ``run()``, the thread died, and the supervisor started a
+            # replacement that failed the same way. The poll below retries from
+            # the persisted cursor, so the honest answer is to say it failed
+            # and keep the loop alive - the phase turns "degraded", which is
+            # what health reads.
+            detail = f"{type(exc).__name__}: {exc}"
+            self.reconnect_failed = True
+            self.last_reconnect_error = f"first fetch: {detail}"
+            self.errors.append(f"first fetch: {detail}")
+            self.log(f"the first fetch failed ({detail}); the poll will retry "
+                     f"every {self.catchup_every:.0f}s")
 
         deadline = None if seconds is None else time.monotonic() + seconds
         next_reconnect = time.monotonic() + self.reconnect_every
@@ -748,6 +866,13 @@ class Runtime:
                 # handled is a no-op here.
                 try:
                     filled = await self.gap_fill()
+                    if self.reconnect_failed:
+                        # A completed fetch is proof the connection works. The
+                        # phase has been "degraded" since the failure, and it
+                        # would stay that way for ever without this.
+                        self.reconnect_failed = False
+                        self.last_reconnect_error = None
+                        self.log("intake recovered: a fetch completed")
                     if filled:
                         self.log(f"poll fetched {len(filled)} message(s): {filled}")
                 except Exception as exc:
@@ -764,8 +889,10 @@ class Runtime:
 
         self.heartbeat("stopped")
         try:
-            self.client.remove_event_handler(self.listener.on_new)
-            self.client.remove_event_handler(self.listener.on_edit)
+            self.client.remove_event_handler(
+                self._on_new_handler or self.listener.on_new)
+            self.client.remove_event_handler(
+                self._on_edit_handler or self.listener.on_edit)
         except Exception:
             pass
         try:
@@ -823,11 +950,18 @@ class ListenerSupervisor:
                  heartbeat_path: Path | None,
                  watchdog_every: float = DEFAULT_WATCHDOG_EVERY_S,
                  stale_after: float = DEFAULT_STALE_AFTER_S,
+                 restart_delay_s: float = DEFAULT_RESTART_DELAY_S,
+                 max_restart_delay_s: float = DEFAULT_MAX_RESTART_DELAY_S,
+                 healthy_after_s: float = 600.0,
                  log: Callable[[str], None] = print) -> None:
         self._spawn = spawn
         self._heartbeat_path = Path(heartbeat_path) if heartbeat_path else None
         self._watchdog_every = max(1.0, float(watchdog_every))
         self._stale_after = max(1.0, float(stale_after))
+        self._restart_delay_s = max(0.0, float(restart_delay_s))
+        self._max_restart_delay_s = max(self._restart_delay_s,
+                                        float(max_restart_delay_s))
+        self._healthy_after_s = max(0.0, float(healthy_after_s))
         self._log = log
         self._lock = threading.Lock()
         self._stop = threading.Event()
@@ -835,6 +969,10 @@ class ListenerSupervisor:
         self._spawned_at = _now()
         self._watchdog: Any = None
         self.restarts = 0
+        #: How many replacements in a row without a healthy run between them.
+        #: Reset once a worker has beaten for ``healthy_after_s``.
+        self.consecutive_restarts = 0
+        self._next_spawn_at = _now()
 
     # -- lifecycle --------------------------------------------------------
     def start(self) -> "ListenerSupervisor":
@@ -901,16 +1039,33 @@ class ListenerSupervisor:
                 age = since_spawn
             dead = not self.is_alive()
             if not dead and age <= self._stale_after:
+                # A worker that has been beating for a while clears the
+                # backoff: the next failure starts again from the short delay
+                # rather than from wherever the last outage left it.
+                if since_spawn >= self._healthy_after_s:
+                    self.consecutive_restarts = 0
+                return
+            if _now() < self._next_spawn_at:
+                # Backing off. Restarting a listener that cannot connect every
+                # ``stale_after`` seconds for ever leaks a client and an event
+                # loop per attempt, and turns a network outage into a process
+                # that slowly fills with dead threads.
                 return
             if dead:
                 reason = "the intake thread has exited"
             else:
                 reason = (f"the intake has not beaten for {age:.0f}s "
                           f"(limit {self._stale_after:.0f}s)")
-            self._log(f"{reason}; starting a replacement intake thread")
+            self.consecutive_restarts += 1
+            delay = min(self._max_restart_delay_s,
+                        self._restart_delay_s * (2 ** (self.consecutive_restarts - 1)))
+            self._log(f"{reason}; starting a replacement intake thread "
+                      f"(attempt {self.consecutive_restarts}, next allowed in "
+                      f"{delay:.0f}s)")
             self._spawned_at = _now()
             self._thread = self._spawn()
             self.restarts += 1
+            self._next_spawn_at = _now() + timedelta(seconds=delay)
 
 
 def start_listener_thread(*, client_factory: Callable[[], Any], listener: MirrorListener,
@@ -924,6 +1079,8 @@ def start_listener_thread(*, client_factory: Callable[[], Any], listener: Mirror
                           rpc_timeout: float = DEFAULT_RPC_TIMEOUT_S,
                           watchdog_every: float = DEFAULT_WATCHDOG_EVERY_S,
                           stale_after: float = DEFAULT_STALE_AFTER_S,
+                          restart_delay_s: float = DEFAULT_RESTART_DELAY_S,
+                          max_restart_delay_s: float = DEFAULT_MAX_RESTART_DELAY_S,
                           ) -> "ListenerSupervisor":
     """Run the listener in a daemon thread beside the HTTP service.
 
@@ -938,7 +1095,11 @@ def start_listener_thread(*, client_factory: Callable[[], Any], listener: Mirror
     ``/livez`` while receiving nothing is the failure that is hardest to see.
     """
 
-    def _run() -> None:
+    #: The newest generation. Every spawn takes the next number, so a runtime
+    #: from an earlier spawn can tell that it has been superseded.
+    generation = {"value": 0}
+
+    def _run(mine: int) -> None:
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         try:
@@ -948,6 +1109,8 @@ def start_listener_thread(*, client_factory: Callable[[], Any], listener: Mirror
                 start_at=start_at, allow_history_import=allow_history_import,
                 notify_retry_every=notify_retry_every, catchup_every=catchup_every,
                 rpc_timeout=rpc_timeout,
+                generation=mine,
+                generation_of=lambda: generation["value"],
             )
             install_signal_handlers(runtime, loop)
             loop.run_until_complete(runtime.run())
@@ -960,11 +1123,15 @@ def start_listener_thread(*, client_factory: Callable[[], Any], listener: Mirror
                 pass
 
     def _spawn() -> "threading.Thread":
-        thread = threading.Thread(target=_run, daemon=True, name="mirror-listener")
+        generation["value"] += 1
+        thread = threading.Thread(target=_run, args=(generation["value"],),
+                                  daemon=True, name="mirror-listener")
         thread.start()
         return thread
 
     return ListenerSupervisor(
         _spawn, heartbeat_path=heartbeat_path,
-        watchdog_every=watchdog_every, stale_after=stale_after, log=log,
+        watchdog_every=watchdog_every, stale_after=stale_after,
+        restart_delay_s=restart_delay_s,
+        max_restart_delay_s=max_restart_delay_s, log=log,
     ).start()

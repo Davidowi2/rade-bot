@@ -59,6 +59,17 @@ DEFAULT_HEALTH_MAX_AGE_S = 90.0
 #: "dead". A monitor that pings during this window gets an honest 200.
 DEFAULT_STARTUP_GRACE_S = 90.0
 
+#: How long the intake may go without a successful fetch before it is reported
+#: unhealthy.
+#:
+#: The heartbeat proves the loop is scheduled; it does not prove the loop is
+#: receiving. Measured against a client that connected and then failed every
+#: poll, the old rule answered ``healthy=True`` with zero messages received -
+#: the same blind spot as the 2026-12-04 outage, from the opposite direction.
+#: A quiet channel is not a failure, so the stamp is the last completed fetch,
+#: not the last message.
+DEFAULT_INTAKE_MAX_AGE_S = 300.0
+
 TRUTHY = {"1", "true", "yes"}
 
 
@@ -305,6 +316,8 @@ class MirrorService:
                                                 DEFAULT_HEALTH_MAX_AGE_S))
         self.startup_grace_s = float(os.getenv("MIRROR_STARTUP_GRACE_S",
                                                 DEFAULT_STARTUP_GRACE_S))
+        self.intake_max_age_s = float(os.getenv("MIRROR_INTAKE_MAX_AGE_S",
+                                                DEFAULT_INTAKE_MAX_AGE_S))
 
     # -- helpers ----------------------------------------------------------
     def _read_heartbeat(self) -> dict | None:
@@ -373,6 +386,27 @@ class MirrorService:
         if phase == "connecting":
             # Still working on it: not a failure, but not listening either.
             return True, "listener is connecting"
+
+        # A ticking loop is not a receiving intake. Everything above proves the
+        # thread is scheduled and connected; this proves a fetch completed. A
+        # listener whose every poll raises writes a fresh beat and reports
+        # "listening" for ever, which is the same green-while-dead shape as the
+        # 2026-12-04 outage from the opposite direction.
+        stamp = state.get("last_success_at")
+        if not stamp:
+            if time.time() - self.started_at < self.startup_grace_s:
+                return True, "listener is starting"
+            return False, "no fetch has succeeded since startup"
+        try:
+            at = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+        except ValueError:
+            return False, "the intake timestamp could not be read"
+        if at.tzinfo is None:
+            at = at.replace(tzinfo=timezone.utc)
+        age = (datetime.now(timezone.utc) - at).total_seconds()
+        if age > self.intake_max_age_s:
+            return False, (f"no successful fetch for {age:.0f}s "
+                           f"(limit {self.intake_max_age_s:.0f}s)")
         return True, "listener is listening"
 
     def intake_limits(self) -> dict:
@@ -603,6 +637,13 @@ class MirrorService:
                     "phase": listener.get("phase"),
                     "heartbeat_age_s": listener.get("heartbeat_age_s"),
                     "reason": listener.get("reason"),
+                    # How long since a fetch actually completed, and how many
+                    # deliveries each path made. "Listening" used to mean the
+                    # loop was scheduled; these two numbers are what make the
+                    # claim checkable from outside the process.
+                    "last_success_at": listener.get("last_success_at"),
+                    "delivered_push": listener.get("delivered_push"),
+                    "delivered_poll": listener.get("delivered_poll"),
                 },
             }
 

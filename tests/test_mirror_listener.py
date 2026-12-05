@@ -908,3 +908,147 @@ def test_the_supervisor_replaces_a_thread_that_exited(tmp_path):
         assert len(spawned) >= 2
     finally:
         supervisor.stop()
+
+
+# --------------------------------------------------------------------------
+# batch 1: the intake must be able to say it is not receiving
+# --------------------------------------------------------------------------
+
+def test_a_completed_fetch_counts_as_a_delivery_even_with_no_messages(tmp_path):
+    """A quiet channel is not a broken one.
+
+    The intake stamp has to be the last *fetch*, not the last message. A weekend
+    with no calls must not read as an outage, or the alarm becomes noise and
+    gets ignored - which is how a real outage gets ignored too.
+    """
+    runtime = _runtime(tmp_path, [])
+    asyncio.run(runtime.connect())
+    asyncio.run(runtime.gap_fill())
+
+    assert runtime.last_success_at is not None, "an empty fetch was not counted"
+    assert runtime.delivered_poll == 1
+    assert runtime.delivered_push == 0
+    assert runtime.intake_age_s() is not None and runtime.intake_age_s() < 5
+
+
+def test_the_poll_and_the_push_path_are_counted_separately(tmp_path):
+    """The D3 measurement: which path actually delivers.
+
+    A push count of zero after a busy day is the proof that the poll is the only
+    delivery path, and it is what decides whether the poll interval can be
+    relaxed or has to be tightened.
+    """
+    runtime = _runtime(tmp_path, [])
+    asyncio.run(runtime.connect())
+    asyncio.run(runtime.gap_fill())
+    assert (runtime.delivered_push, runtime.delivered_poll) == (0, 1)
+
+    asyncio.run(runtime.deliver(runtime.listener.on_new,
+                                SimpleNamespace(message=msg(500))))
+    assert runtime.delivered_push == 1, "a push was not counted"
+    assert runtime.delivered_poll == 1
+
+
+def test_a_failed_first_fetch_does_not_end_the_run(tmp_path):
+    """One transient error at boot used to kill the listener for good.
+
+    The exception left ``run()``, the thread died, and the supervisor started a
+    replacement that failed identically. The poll retries from the persisted
+    cursor, so the run has to survive the first failure and report degraded.
+    """
+    class FailsOnce(FakeClient):
+        def __init__(self, messages):
+            super().__init__(messages)
+            self.calls = 0
+
+        async def iter_messages(self, entity, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                raise ConnectionError("the first fetch fails")
+            for message in self.messages:
+                if message.id > (kwargs.get("min_id") or 0):
+                    yield message
+
+    runtime = _runtime(tmp_path, [msg(700)], client=FailsOnce([msg(700)]),
+                       catchup_every=0.05, start_at="100")
+
+    started = time.monotonic()
+    asyncio.run(runtime.run(seconds=1.5))
+    assert time.monotonic() - started < 8, "the run hung after the first failure"
+
+    beat = json.loads((tmp_path / "beat.json").read_text(encoding="utf-8"))
+    assert beat["phase"] == "stopped", "the run did not reach its own loop"
+    assert runtime.errors and "first fetch" in runtime.errors[0]
+    # The poll recovered it, so the message still arrived and the run is not
+    # stuck reporting a connection failure that has since healed.
+    assert runtime.listener.state.last_message_id >= 700
+    assert runtime.reconnect_failed is False, "the recovery was never reported"
+
+
+def test_a_superseded_runtime_stops_processing(tmp_path):
+    """The supervisor cannot kill a wedged thread, so the thread must stand down.
+
+    Both runtimes are handed the same MirrorListener, so a zombie that wakes up
+    would share the cursor and the notifier. The generation is what makes it
+    silent.
+    """
+    generation = {"value": 1}
+    runtime = _runtime(tmp_path, [], generation=1,
+                       generation_of=lambda: generation["value"])
+    runtime.entity = "@source"
+
+    generation["value"] = 2  # a replacement was spawned
+    assert runtime.is_current() is False
+
+    out = asyncio.run(runtime.deliver(runtime.listener.on_new,
+                                      SimpleNamespace(message=msg(900))))
+    assert out.get("status") == "superseded"
+    assert runtime.listener.ledger.counts() == {}, "a zombie wrote to the ledger"
+    assert asyncio.run(runtime.gap_fill()) == [], "a zombie replayed the channel"
+    assert runtime.delivered_push == 0 and runtime.delivered_poll == 0
+
+
+def test_a_superseded_runtime_does_not_write_the_heartbeat(tmp_path):
+    """A zombie beat would make its own replacement look healthy."""
+    generation = {"value": 1}
+    runtime = _runtime(tmp_path, [], generation=1,
+                       generation_of=lambda: generation["value"])
+    runtime.heartbeat("listening")
+    beat = tmp_path / "beat.json"
+    first = beat.read_text(encoding="utf-8")
+
+    generation["value"] = 2
+    runtime.heartbeat("stopped")
+    assert beat.read_text(encoding="utf-8") == first, \
+        "a superseded runtime overwrote the beat"
+
+
+def test_the_supervisor_backs_off_between_replacements(tmp_path):
+    """Restarting every stale_after seconds for ever leaks a client per attempt."""
+    from rade.observer.listener import ListenerSupervisor
+
+    spawned: list[int] = []
+
+    def spawn():
+        spawned.append(1)
+        thread = threading.Thread(target=lambda: None, daemon=True)
+        thread.start()
+        thread.join()  # exits immediately: the worst case for a supervisor
+        return thread
+
+    supervisor = ListenerSupervisor(
+        spawn, heartbeat_path=None, watchdog_every=0.02, stale_after=0.05,
+        restart_delay_s=0.4, max_restart_delay_s=0.4,
+        log=lambda *_: None).start()
+    try:
+        assert _wait_until(lambda: len(spawned) >= 2, timeout=2.0)
+        assert supervisor.consecutive_restarts >= 1
+        # The next replacement is not allowed for another 0.4 s, so nothing may
+        # appear inside this window.
+        count = len(spawned)
+        time.sleep(0.2)
+        assert len(spawned) == count, (
+            f"a replacement was spawned inside the backoff window: "
+            f"{count} -> {len(spawned)}")
+    finally:
+        supervisor.stop()
