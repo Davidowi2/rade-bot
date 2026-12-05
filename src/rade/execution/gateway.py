@@ -34,6 +34,7 @@ from rade.execution.broker import (
     BrokerOrder,
     BrokerPosition,
     BrokerQuote,
+    BrokerRateLimited,
     BrokerRefused,
     BrokerSpec,
     OrderAck,
@@ -76,6 +77,11 @@ TRANSIENT_MARKERS = (
     "timed out",
     "timeout",
     "429",
+    # Cloudflare's "you are being rate limited" page. Usually arrives with
+    # "Access denied" and an HTML body, both of which match already - but a
+    # bare status line does not, and this is the error that closed a trade on
+    # 2026-12-04 by being read as "the broker refused".
+    "1015",
     "502",
     "503",
     "504",
@@ -238,7 +244,7 @@ class TradeLockerGateway:
         """
         remaining = self._edge_open_until - time.monotonic()
         if remaining > 0:
-            raise BrokerError(
+            raise BrokerRateLimited(
                 f"the broker's gateway has refused {self._edge_streak} consecutive "
                 f"requests; backing off for {remaining:.0f}s before trying again")
 
@@ -279,6 +285,15 @@ class TradeLockerGateway:
                 self._edge_ok()
                 return result
         assert last is not None
+        if is_transient(last):
+            # The edge refused us; the broker never answered. Saying so lets
+            # the caller skip the pass instead of recording a trade failure -
+            # but the edge's own words are kept, because "Access denied" and
+            # "error 1015" are the difference between a throttled account and
+            # a blocked one.
+            raise BrokerRateLimited(self._scrub(
+                f"{what} failed: the broker's edge refused the request "
+                f"({type(last).__name__}: {last})")) from last
         raise self._fail(last, what) from last
 
     def _order_by_strategy(self, strategy_id: str) -> tuple[str, int | None]:

@@ -37,6 +37,7 @@ from rade.execution.broker import (
     Broker,
     BrokerError,
     BrokerPosition,
+    BrokerRateLimited,
     BrokerRefused,
     BrokerSpec,
     OrderAck,
@@ -80,6 +81,10 @@ from rade.observer.mirror_pipeline import (
     event_key,
     text_hash,
 )
+
+#: How often a throttled broker may be reported. An open breaker refuses every
+#: call for minutes; one line a minute is a signal, one every pass is noise.
+RATE_LIMIT_LOG_EVERY_S = 60.0
 
 #: Trade states. ``open`` and ``partial`` are the ones a manager acts on.
 STATE_VALIDATED = "validated"
@@ -386,6 +391,9 @@ class ExecutionEngine:
         self.limits = limits or RiskLimits()
         #: The verdict of the most recent guard evaluation, for the status page.
         self._last_guard: GuardVerdict | None = None
+        #: When a rate limit was last reported, so an open breaker produces one
+        #: line a minute instead of one every management pass.
+        self._rate_limit_logged_at = 0.0
         #: How far back to look for the same signal text posted again. The
         #: channel re-posts calls as separate messages, so the id-based
         #: uniqueness constraint cannot catch it. 0 disables the check.
@@ -1503,6 +1511,10 @@ class ExecutionEngine:
         """
         try:
             positions = self.broker.positions()
+        except BrokerRateLimited:
+            # Not "unreadable": the call was refused before it left the
+            # process, so there is nothing to report about the trade.
+            raise
         except BrokerError as exc:
             self.log(f"could not read the broker's positions: {exc}")
             return POSITIONS_UNREADABLE
@@ -1604,7 +1616,8 @@ class ExecutionEngine:
     def manage(self) -> dict:
         """Run one management pass over every open trade."""
         summary = {"considered": 0, "closed": 0, "partial": 0, "stops_moved": 0,
-                   "stopped": 0, "pending_fill": 0, "errors": 0}
+                   "stopped": 0, "pending_fill": 0, "errors": 0,
+                   "rate_limited": False}
         for row in self.ledger.list_trades(states=(STATE_VALIDATED, STATE_SUBMITTED,
                                                    STATE_ACCEPTED, STATE_OPEN,
                                                    STATE_PARTIAL)):
@@ -1644,6 +1657,16 @@ class ExecutionEngine:
                             outcome = self.manage_trade(trade)
                         elif outcome.get("waiting"):
                             summary["pending_fill"] += 1
+            except BrokerRateLimited as exc:
+                # The refusal is aimed at this process, not at this trade: the
+                # next trade would be refused identically, so the pass stops
+                # here rather than asking again per position. Nothing is lost -
+                # every open position still carries its stop and target at the
+                # broker - and the trade is not counted as an error, because
+                # nothing about it failed.
+                summary["rate_limited"] = True
+                self._report_rate_limit(exc)
+                break
             except Exception as exc:
                 summary["errors"] += 1
                 self.log(f"management error for {trade.trade_id}: "
@@ -1661,6 +1684,21 @@ class ExecutionEngine:
                 summary["stopped"] += 1
         summary["review_resolved"] = self._resolve_closed_reviews()
         return summary
+
+    def _report_rate_limit(self, exc: BaseException) -> None:
+        """Say that the broker is throttling us, at most once a minute.
+
+        An open breaker refuses every call for up to five minutes. Reporting
+        that on every five-second pass produces sixty lines about a position
+        that is still correctly protected by its attached stop, and buries the
+        one line that tells the operator what is happening.
+        """
+        now = time.monotonic()
+        if now - self._rate_limit_logged_at < RATE_LIMIT_LOG_EVERY_S:
+            return
+        self._rate_limit_logged_at = now
+        self.log("the broker is throttling this process; management is paused "
+                 f"until it clears: {exc}")
 
     def _resolve_closed_reviews(self) -> int:
         """Close review trades whose position the broker no longer holds.
@@ -1797,6 +1835,8 @@ class ExecutionEngine:
 
         try:
             quote = self.broker.quote()
+        except BrokerRateLimited:
+            raise
         except BrokerError as exc:
             # Not a failure of the trade: the position is still protected by
             # the stop and target attached at the broker, and the next pass

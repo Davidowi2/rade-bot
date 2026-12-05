@@ -14,7 +14,7 @@ from __future__ import annotations
 import pandas as pd
 import pytest
 
-from rade.execution.broker import BrokerError
+from rade.execution.broker import BrokerError, BrokerRateLimited
 from rade.execution.gateway import (
     READ_ATTEMPTS,
     TradeLockerGateway,
@@ -288,3 +288,69 @@ def test_an_order_is_refused_locally_while_the_breaker_is_open():
     assert ack.accepted is False
     assert "backing off" in ack.detail
     assert len(client.created) == 0
+
+
+# ---------------------------------------------------------------------------
+# B4 - a throttled broker is a rate limit, not a broken trade
+# ---------------------------------------------------------------------------
+
+
+def test_a_cloudflare_1015_page_counts_as_the_edge():
+    """The page that closed a trade on 2026-12-04 by reading as an answer.
+
+    Cloudflare's rate-limit page arrives as HTML with "Access denied", so it is
+    usually caught. A bare status line was not, and this is the marker that
+    closes that gap.
+    """
+    assert is_transient(Exception("error code: 1015"))
+    assert is_transient(Exception("Cloudflare: 1015 You are being rate limited"))
+
+
+def test_a_refused_read_is_reported_as_a_rate_limit():
+    """Not the same failure as a broker that answered with something unusable.
+
+    The distinction is what lets management skip a pass instead of recording a
+    trade error every five seconds while the breaker is open.
+    """
+    client = Client()
+    client.position_failures = 99
+    gw = gateway(client)
+
+    with pytest.raises(BrokerRateLimited) as caught:
+        gw.positions()
+
+    assert isinstance(caught.value, BrokerError), (
+        "callers that only know BrokerError must still catch it")
+    # The edge's own words are kept: "Access denied" and "1015" are how a
+    # throttled account is told apart from a blocked one.
+    assert "Access denied" in str(caught.value) or "doctype" in str(caught.value)
+
+
+def test_an_open_breaker_reports_a_rate_limit():
+    client = Client()
+    client.position_failures = 99
+    gw = gateway(client)
+    with pytest.raises(BrokerRateLimited):
+        gw.positions()
+
+    with pytest.raises(BrokerRateLimited) as caught:
+        gw.positions()
+    assert "backing off" in str(caught.value)
+    assert client.position_calls == 2, "the breaker did not stop the second call"
+
+
+def test_a_broker_answer_is_still_a_plain_error_not_a_rate_limit():
+    """A rejection is the broker speaking, so it must not be swallowed."""
+    client = Client()
+
+    def refuse():
+        client.position_calls += 1
+        raise Exception("Rejected: insufficient margin")
+
+    client.get_all_positions = refuse
+    gw = gateway(client)
+
+    with pytest.raises(BrokerError) as caught:
+        gw.positions()
+    assert not isinstance(caught.value, BrokerRateLimited)
+    assert client.position_calls == 1, "a rejection is not worth repeating"

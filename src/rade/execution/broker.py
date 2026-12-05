@@ -41,6 +41,20 @@ class BrokerRefused(BrokerError):
     """The gateway refused to act at all (wrong environment, missing config)."""
 
 
+class BrokerRateLimited(BrokerError):
+    """The broker's edge is throttling us, so nothing was asked and nothing decided.
+
+    This is separate from ``BrokerError`` because it is not a failure of any
+    trade. An open breaker means every call is refused locally before it leaves
+    the process, and a manager that reports that as a management error every
+    five seconds fills the log with twelve lines a minute about a position that
+    is still correctly protected by its attached stop.
+
+    It is also the one error where trying the next trade is pointless: the
+    refusal is aimed at the caller, not at the request.
+    """
+
+
 @dataclass(frozen=True)
 class BrokerSpec:
     """Everything the broker reports about the instrument and the account.

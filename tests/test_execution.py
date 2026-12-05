@@ -31,6 +31,7 @@ from rade.execution.broker import (
     BrokerOrder,
     BrokerPosition,
     BrokerQuote,
+    BrokerRateLimited,
     BrokerRefused,
     BrokerSpec,
     OrderAck,
@@ -2294,3 +2295,110 @@ def test_the_engine_refuses_when_the_market_moved_after_the_size_was_fitted(tmp_
     assert outcome["executed"] is False
     assert broker.place_calls == []
     assert "moved since" in outcome["reason"]
+
+
+# ---------------------------------------------------------------------------
+# B4 - a throttled broker pauses management instead of failing it
+# ---------------------------------------------------------------------------
+
+
+class ThrottledBroker(FakeBroker):
+    """A broker whose breaker can be opened after a trade is already running."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.positions_calls = 0
+        self.throttled = False
+
+    def positions(self):
+        self.positions_calls += 1
+        if self.throttled:
+            raise BrokerRateLimited(
+                "the broker's gateway has refused 2 consecutive requests; "
+                "backing off for 60s before trying again")
+        return super().positions()
+
+
+def _open_trade(engine, ledger):
+    result = evaluated()
+    engine.execute(result, envelope())
+    trade_id = trade_id_for(result.event_key)
+    engine.confirm_fill(ManagedTrade.from_row(ledger.get_trade(trade_id)))
+    return trade_id
+
+
+def test_a_throttled_pass_is_not_counted_as_a_management_error(tmp_path):
+    """Nothing about the trade failed, so the trade must not be reported as failed.
+
+    The position is still protected by the stop and target attached at the
+    broker. Counting this as an error every five seconds makes the status page
+    claim a fault that does not exist.
+    """
+    broker = ThrottledBroker()
+    engine, ledger, _ = engine_for(tmp_path, broker)
+    trade_id = _open_trade(engine, ledger)
+    broker.throttled = True
+
+    summary = engine.manage()
+
+    assert summary["rate_limited"] is True
+    assert summary["errors"] == 0, "a rate limit was recorded as a trade failure"
+    # And the trade is untouched: still open, still protected at the broker.
+    assert ManagedTrade.from_row(ledger.get_trade(trade_id)).state == STATE_OPEN
+
+
+def test_a_throttled_pass_stops_instead_of_asking_once_per_trade(tmp_path):
+    """The refusal is aimed at the process, not at one position."""
+    broker = ThrottledBroker()
+    engine, ledger, _ = engine_for(tmp_path, broker)
+    first = _open_trade(engine, ledger)
+    broker.throttled = True
+    broker.positions_calls = 0
+    broker.throttled = True
+    broker.positions_calls = 0
+
+    # A second open trade, so there is something for the loop to skip past.
+    row = dict(ledger.get_trade(first))
+    row["trade_id"] = first + "-second"
+    row["strategy_id"] = first + "-second"
+    ledger.open_trade(row)
+
+    summary = engine.manage()
+
+    assert summary["rate_limited"] is True
+    assert broker.positions_calls == 1, (
+        f"the pass kept asking: {broker.positions_calls} position reads")
+
+
+def test_a_throttled_broker_is_reported_once_a_minute(tmp_path):
+    """An open breaker lasts minutes; a line every pass buries the first one."""
+    lines: list[str] = []
+    broker = ThrottledBroker()
+    engine, ledger, _ = engine_for(tmp_path, broker)
+    engine.log = lines.append
+    _open_trade(engine, ledger)
+    broker.throttled = True
+
+    for _ in range(12):          # a minute of passes at five seconds
+        engine.manage()
+
+    reported = [line for line in lines if "throttling" in line]
+    assert len(reported) == 1, f"reported {len(reported)} times in a minute"
+
+
+def test_the_throttle_is_reported_again_once_the_window_passes(tmp_path, monkeypatch):
+    import rade.execution.engine as engine_module
+
+    lines: list[str] = []
+    broker = ThrottledBroker()
+    engine, ledger, _ = engine_for(tmp_path, broker)
+    engine.log = lines.append
+    _open_trade(engine, ledger)
+    broker.throttled = True
+
+    engine.manage()
+    # Move the throttle clock back rather than sleeping a minute.
+    engine._rate_limit_logged_at -= engine_module.RATE_LIMIT_LOG_EVERY_S + 1
+    engine.manage()
+
+    assert len([line for line in lines if "throttling" in line]) == 2

@@ -448,8 +448,7 @@ live service.
 | **D3** latency | `listener.py`, config | log `delivered_by` (`push` or `poll`) per message; deploy and watch for a few hours. Push works → keep a 60 s poll as backstop. No push → `MIRROR_CATCHUP_EVERY_S=3`. | the log shows which path delivered, and `channel lag` drops from ~15 s to the poll interval or below |
 | **D1** reward:risk gate, 0.9 | `engine.py` | pre-trade: `r = |final − quote| / |quote − stop|`; refuse below `MIRROR_MIN_ENTRY_R` naming the numbers. Re-check against the actual fill in `confirm_fill` and flag if it fell below. Reward is measured to the **final** target, never TP1. | 0.89 refuses, 0.91 passes, both sides; no double-fire with `_fill_beyond_final_target` |
 | **D2** bounded stop wait | `engine.py` | after `MIRROR_STOP_WAIT_S` (600) from the first `stop_waiting`, arm the stop one spread **behind** the fill instead of at it. | with a frozen spread the stop arms at the deadline; with room it arms immediately |
-| **B4** rate-limit branch | `gateway.py`, `engine.py` | 429 or a 1015 body raises `BrokerRateLimited`; the manager enters a cooldown (60 → 120 → 300 s) and skips passes instead of retrying into the ban. | a rate-limited broker produces one cooldown, not a retry storm |
-| **B5** robust spread | `engine.py` | rolling median of the last 20 spreads, floored at one tick, instead of the instantaneous quote. | a single spiked quote does not inflate the buffer |
+| **B4** rate-limit branch | `gateway.py`, `engine.py` | 429 or a 1015 body raises `BrokerRateLimited`; the manager enters a cooldown (60 → 120 → 300 s) and skips passes instead of retrying into the ban. | a rate-limited broker produces one cooldown, not a retry storm || **B5** robust spread | `engine.py` | rolling median of the last 20 spreads, floored at one tick, instead of the instantaneous quote. | a single spiked quote does not inflate the buffer |
 | **B7** one quote per pass | `engine.py` | fetch the quote once in `manage()` and pass it down. (3.1 calls/pass measured; this removes ~1.1 of them.) | call count per pass drops, measured with the same probe |
 | **B8** honest pin | `requirements-mirror.txt` | pin `pydantic-settings` at the version that actually installs, with the reason in a comment — or drop it if `BaseSettings` is not load-bearing. | `pip install --dry-run -r` resolves with no backtracking |
 | **D6** monitoring | new table + job | write a `service_heartbeat` row every 60 s; alert when `beat_at` is older than 5 minutes. | needs a destination for the alert before it can be built |
@@ -526,6 +525,41 @@ Eleven tests in `tests/test_mirror_listener.py`. The blueprint change tripped
 `test_config_agreement`, which is the guard doing its job: `render.yaml` and
 `scripts/update_render_env.py` both described the interval and only one was
 updated. Both say 3 now.
+
+#### B4 — shipped, and narrower than planned. B7 — measured, and already done
+
+**B4 was mostly already there.** The gateway has had an edge breaker since
+`b0df6ac`: two consecutive transient refusals open it, and each further refusal
+extends the cooldown 60 → 120 → 180 → 240 → 300 s. What was missing was not the
+cooldown but the *distinction*: every failure arrived as `BrokerError`, so the
+manager could not tell "the edge refused the request before it left the process"
+from "the broker answered with something unusable". It reported the first as a
+trade failure on every five-second pass — twelve lines a minute about a position
+that was still correctly protected by its attached stop.
+
+| change | why |
+|---|---|
+| `BrokerRateLimited(BrokerError)` | a subclass, so every existing `except BrokerError` still catches it |
+| `_edge_guard` and a refused `_read` raise it | the refusal is aimed at the caller, not at the request |
+| `"1015"` added to the transient markers | the Cloudflare page usually matches on HTML or "Access denied", but a bare status line did not — and 1015 is what closed a trade on 2026-12-04 |
+| `_position_for` and the quote read re-raise it | otherwise the subclass is swallowed and becomes "positions unreadable", which is the bug again in a new coat |
+| `manage()` stops the pass and does not count an error | trying the next trade would be refused identically; nothing about any trade failed |
+| `_report_rate_limit` throttles to one line a minute | an open breaker lasts minutes; one line a pass buries the first |
+
+The edge's own words are kept in the message. `"Access denied"` and `"error
+1015"` are the difference between a throttled account and a blocked one, and
+that detail is what the operator needs.
+
+**B7 was already satisfied and I am not refactoring it.** Measured with the
+census probe: 11 quotes over 10 management passes. Ten of those are the one
+quote each pass needs; the eleventh is the *entry* path, where a fresh quote is
+correct — an entry must be priced at the moment of entry, not from a value read
+earlier. There is no second quote inside management to remove. The earlier
+"1.1 per pass" was the entry path being counted, not a leak.
+
+Evidence: 4 new gateway tests and 4 new engine tests, and all four engine tests
+were confirmed to fail with the two `except BrokerRateLimited: raise` clauses
+removed. 766 tests in total.
 
 #### D6 — built differently, and why
 
