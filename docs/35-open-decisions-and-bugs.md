@@ -475,25 +475,45 @@ It is not free, so it is not a fixed number:
 `/healthz` reports `poll_interval_s`, so the effective interval is observable
 rather than inferred from configuration — the same discipline as B6.
 
-**Measured after the deploy, and it contradicts the premise of D3.** With the
-interval at 15 s, the fetch stamp advanced every **30.4 s**, exactly, with
-nothing in the log. That is not a 15 s poll: it is a 15 s poll whose every fetch
-was being delayed by a flood wait that Telethon absorbed silently, because
-`flood_sleep_threshold` defaults to 60 s — any wait shorter than that is slept
-inside the client, never raised, never logged. The interval was never the
-binding constraint; the fetch cost was.
+**Measured after the deploy — and my first reading of it was wrong.** With the
+interval at 15 s the fetch stamp advanced every **30.4 s**, exactly, with
+nothing in the log. I concluded Telethon was absorbing a flood wait
+(`flood_sleep_threshold` defaults to 60 s). That was wrong. The 30 s was the
+**heartbeat write interval**: the file carries `last_success_at`, so the stamp
+is only as fresh as the last beat, and a poll running at any speed measures as
+30 s through it.
 
-Three consequences, all now handled:
+The real numbers, once the interval was 3 s and `fetch_s` existed:
+
+| measured | value |
+|---|---|
+| poll interval | 3.0 s |
+| one fetch costs | **0.19 s** |
+| fetches in 110 s | 38 (≈2.9 s apart) |
+| flood waits | **none** — no `poll took` line, no wait logged, interval never widened |
+| `delivered_push` | still 0 |
+
+So the poll does run every 3 s, a fetch is cheap, and Telegram is not rate
+limiting at that speed. D3's premise was right; my diagnosis of the 30 s was
+not, and the correction is the useful part: **the file's beat interval was
+masquerading as the fetch cadence.**
+
+Three changes, one of which is the actual fix:
 
 | finding | change |
 |---|---|
-| the flood wait was invisible | `connect()` sets `client.flood_sleep_threshold = 0`, so the wait becomes an exception this runtime can see, log and honour |
-| the fetch cost was unmeasured | the poll is timed, `fetch_s` is in the heartbeat and on `/healthz`, and a fetch slower than its interval is logged |
-| 3 s cannot be reached by wishing | the adaptive backoff decides the floor from evidence instead of configuration |
+| the beat was 30 s, so the stamp was up to 30 s stale and a 3 s poll measured as 30 s | `HEARTBEAT_INTERVAL_S` 30 → 5 |
+| the fetch cost was unmeasured | the poll is timed; `fetch_s` is in the heartbeat and on `/healthz`; a fetch slower than its interval is logged |
+| a flood wait would still be invisible | `connect()` sets `client.flood_sleep_threshold = 0`, so a wait surfaces as an exception this runtime logs and honours instead of one Telethon swallows |
 
-So D3 is not "set the interval to 3 and latency falls". It is "find out what a
-fetch actually costs, then set the interval to something the account can
-sustain". The 3 s value is the target; the measurement decides whether it holds.
+The third is defensive, not the cause of anything measured here — no flood wait
+has been observed. It stays because a wait nobody can see is the same class of
+problem as the 17-hour outage: green everywhere, wrong underneath.
+
+**Not settled:** `delivered_push` is still 0, but no message has arrived while
+the counters were being watched, so it remains unproven rather than disproven.
+The first real signal decides whether push works and whether 3 s is the floor or
+a backstop.
 
 Also learned: a blueprint `value:` change in `render.yaml` **does not reach an
 existing service on redeploy**. `MIRROR_CATCHUP_EVERY_S` stayed at 15 through

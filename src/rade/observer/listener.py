@@ -47,7 +47,15 @@ from rade.observer.notify import (
     retry_failed_notifications,
 )
 
-HEARTBEAT_INTERVAL_S = 30.0
+#: How often the heartbeat file is written while the phase is unchanged.
+#:
+#: This was 30s, and that number lied. The file carries ``last_success_at``, so
+#: with a 30s beat the stamp was up to 30s stale, and a poll actually running
+#: every 3 seconds *measured* as one running every 30 - which is exactly the
+#: wrong conclusion to reach while trying to measure latency. Five seconds
+#: keeps the file honest about a fast poll without turning it into a write
+#: every tick.
+HEARTBEAT_INTERVAL_S = 5.0
 #: How soon to try again after a failed reconnect, instead of waiting out the
 #: whole reconnect interval with the intake disconnected.
 RECONNECT_RETRY_DELAY_S = 30.0
