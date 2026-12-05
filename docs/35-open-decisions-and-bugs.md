@@ -454,6 +454,42 @@ live service.
 | **B8** honest pin | `requirements-mirror.txt` | pin `pydantic-settings` at the version that actually installs, with the reason in a comment — or drop it if `BaseSettings` is not load-bearing. | `pip install --dry-run -r` resolves with no backtracking |
 | **D6** monitoring | new table + job | write a `service_heartbeat` row every 60 s; alert when `beat_at` is older than 5 minutes. | needs a destination for the alert before it can be built |
 
+#### D6 — built differently, and why
+
+The plan above was written before B6 landed, and B6 changed the premise. A
+`service_heartbeat` row in Supabase existed to answer "is the process alive and
+receiving", because `/healthz` could not be trusted to say so. `/healthz` can
+now be trusted, so the table would be a second source of truth that can
+disagree with the first. It was dropped.
+
+The alerter is a thread **inside the service** (`intake_alert.py`), because the
+failure that cost 17 hours was a wedged listener inside a *live* process: the
+HTTP server answered and `thread_alive` was true. Nothing outside could tell
+that apart from a quiet channel, and nothing outside could say why. This reads
+the same fetch stamp the health rule reads and quotes the reason.
+
+| behaviour | value |
+|---|---|
+| check interval | `MIRROR_ALERT_EVERY_S`, default 60 |
+| first alert | as soon as health is unhealthy - the same budget `/healthz` uses, so the two can never disagree |
+| repeat while still down | every `MIRROR_ALERT_REPEAT_S`, default 1800 (a 40-minute outage is 3 messages, not 40) |
+| recovery | one message, then silence |
+| a failed send | retried next cycle; never recorded as sent |
+| boot | silent for the first interval, so a deploy does not page |
+| shutdown | `stop()` before the process exits, so a restart is not an outage |
+
+**What this does not cover:** the whole process dying. Nothing inside a dead
+process can report its own death. That case is what `/healthz` is for, and it is
+now honest - the external monitor already pointed at it is the answer, and it
+needs configuration rather than code.
+
+Evidence: 18 tests in `tests/test_intake_alert.py`; an end-to-end run against a
+real `MirrorService` with a beat 41 minutes stale produced HTTP 503 and one
+alert reading "no successful fetch for 2460s (limit 300s)", then held on the
+next check. The Telegram leg is the same `notifier_from_env()` object the
+startup report uses, and the deploy log shows `startup report sent: True`.
+
+
 **Batch 2 acceptance:** suite green, deployed, and one live signal observed end
 to end with the lag, the fill, the r at entry and the r at fill all in the log.
 

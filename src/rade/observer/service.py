@@ -1432,6 +1432,20 @@ def main(argv: list[str] | None = None) -> int:
             print(f"startup report failed: {type(exc).__name__}: {exc}",
                   file=sys.stderr, flush=True)
 
+    # An honest /healthz that nobody is watching is still silence. On
+    # 2026-12-04 the intake stopped receiving and the operator learned about it
+    # seventeen hours later; this is the thread that would have said so, from
+    # inside the process that was still alive to notice.
+    alerter = None
+    if notifier is not None and handle.expected:
+        try:
+            from rade.observer.intake_alert import start_intake_alert
+            alerter = start_intake_alert(service, notifier,
+                                         log=lambda line: print(line, flush=True))
+        except Exception as exc:
+            print(f"the intake alerter did not start: {type(exc).__name__}: {exc}",
+                  file=sys.stderr, flush=True)
+
     handler = make_handler(service, log=lambda line: print(line, flush=True))
     intake = service.intake_limits()
     print(f"intake limits: {intake}", flush=True)
@@ -1465,6 +1479,10 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        # Stop alerting before the process goes: a shutdown is not an outage,
+        # and a restarting deploy should not page the operator.
+        if alerter is not None:
+            alerter.stop()
         httpd.server_close()
     return 0
 
