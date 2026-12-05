@@ -475,6 +475,33 @@ It is not free, so it is not a fixed number:
 `/healthz` reports `poll_interval_s`, so the effective interval is observable
 rather than inferred from configuration — the same discipline as B6.
 
+**Measured after the deploy, and it contradicts the premise of D3.** With the
+interval at 15 s, the fetch stamp advanced every **30.4 s**, exactly, with
+nothing in the log. That is not a 15 s poll: it is a 15 s poll whose every fetch
+was being delayed by a flood wait that Telethon absorbed silently, because
+`flood_sleep_threshold` defaults to 60 s — any wait shorter than that is slept
+inside the client, never raised, never logged. The interval was never the
+binding constraint; the fetch cost was.
+
+Three consequences, all now handled:
+
+| finding | change |
+|---|---|
+| the flood wait was invisible | `connect()` sets `client.flood_sleep_threshold = 0`, so the wait becomes an exception this runtime can see, log and honour |
+| the fetch cost was unmeasured | the poll is timed, `fetch_s` is in the heartbeat and on `/healthz`, and a fetch slower than its interval is logged |
+| 3 s cannot be reached by wishing | the adaptive backoff decides the floor from evidence instead of configuration |
+
+So D3 is not "set the interval to 3 and latency falls". It is "find out what a
+fetch actually costs, then set the interval to something the account can
+sustain". The 3 s value is the target; the measurement decides whether it holds.
+
+Also learned: a blueprint `value:` change in `render.yaml` **does not reach an
+existing service on redeploy**. `MIRROR_CATCHUP_EVERY_S` stayed at 15 through
+the deploy that shipped the new code. `PUT /v1/services/{id}/env-vars/{KEY}`
+sets one key without touching the rest — unlike the collection `PUT`, which
+replaces the whole set and, because the `GET` omits every `sync: false` secret,
+would delete the Telegram and Supabase credentials.
+
 Eleven tests in `tests/test_mirror_listener.py`. The blueprint change tripped
 `test_config_agreement`, which is the guard doing its job: `render.yaml` and
 `scripts/update_render_env.py` both described the interval and only one was

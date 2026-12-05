@@ -434,6 +434,10 @@ class Runtime:
         # value and only widens when Telegram says the poll is too fast.
         self.poll_interval = float(self.catchup_every)
         self._successes_since_flood = 0
+        # How long the last successful fetch took. At a 3-second interval this
+        # is the number that decides the real latency: if a fetch costs 30s,
+        # the interval is decoration.
+        self.last_fetch_s: float | None = None
 
     def is_current(self) -> bool:
         """Whether this runtime is still the one allowed to write.
@@ -531,6 +535,16 @@ class Runtime:
             ) from None
 
     async def connect(self) -> None:
+        # Telethon absorbs any flood wait shorter than this threshold by
+        # sleeping, without raising and without logging. The default is 60s, and
+        # that is why a 15-second poll was measured running every 30.4s with no
+        # error anywhere: the wait was being taken inside the client, so the
+        # poll interval was never the binding constraint. Zero turns it into an
+        # exception this runtime can see, log, and wait out deliberately.
+        try:
+            self.client.flood_sleep_threshold = 0
+        except Exception:  # pragma: no cover - fake clients in tests
+            pass
         await self._bounded(self.client.connect(), "connecting to Telegram")
         if hasattr(self.client, "is_user_authorized") and not await self._bounded(
                 self.client.is_user_authorized(), "checking the Telegram session"):
@@ -836,6 +850,8 @@ class Runtime:
             # What the poll is actually running at. Wider than catchup_every_s
             # only while Telegram is asking for room.
             "poll_interval_s": round(self.poll_interval, 1),
+            "fetch_s": (round(self.last_fetch_s, 2)
+                        if self.last_fetch_s is not None else None),
             "reconnect_every_s": self.reconnect_every,
             # Whether the intake is *receiving*, as opposed to merely ticking.
             "last_success_at": (self.last_success_at.isoformat()
@@ -937,8 +953,16 @@ class Runtime:
                 # a plain gap fill, so it is idempotent: the ledger refuses
                 # anything already stored, and a message the push path already
                 # handled is a no-op here.
+                started = time.monotonic()
                 try:
                     filled = await self.gap_fill()
+                    self.last_fetch_s = time.monotonic() - started
+                    if self.last_fetch_s > max(2.0, self.poll_interval):
+                        # Slower than the interval it is scheduled on: the
+                        # cadence is set by the fetch, not by the timer, and
+                        # saying so is the only way that is visible.
+                        self.log(f"poll took {self.last_fetch_s:.1f}s "
+                                 f"(interval {self.poll_interval:.0f}s)")
                     self.note_poll_success()
                     if self.reconnect_failed:
                         # A completed fetch is proof the connection works. The

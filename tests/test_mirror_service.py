@@ -99,7 +99,8 @@ def test_healthz_is_public_and_reports_the_listener_state(live):
     assert set(body["listener"]) == {"expected", "healthy", "phase",
                                      "heartbeat_age_s", "reason",
                                      "last_success_at", "delivered_push",
-                                     "delivered_poll", "poll_interval_s"}
+                                     "delivered_poll", "poll_interval_s",
+                                     "fetch_s"}
     assert "@source" not in json.dumps(body)
 
 

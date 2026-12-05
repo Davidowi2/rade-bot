@@ -1342,3 +1342,53 @@ def test_a_flood_wait_does_not_count_as_a_delivery(tmp_path):
     # Only the boot fetch delivered.
     assert runtime.delivered_poll == 1
     assert client.flooded == 1
+
+
+def test_the_client_is_told_not_to_absorb_flood_waits(tmp_path):
+    """Telethon sleeps a flood wait under 60s without raising or logging.
+
+    Measured in production: a 15-second poll ran every 30.4s with nothing in the
+    log, because the wait was taken inside the client. Setting the threshold to
+    zero is what makes the wait an exception the runtime can see and honour.
+    """
+    client = FakeClient([])
+    runtime = _runtime(tmp_path, [], client=client)
+    asyncio.run(runtime.connect())
+
+    assert getattr(client, "flood_sleep_threshold", None) == 0, (
+        "the client will silently swallow flood waits again")
+
+
+def test_how_long_a_fetch_took_is_recorded(tmp_path):
+    """At a 3-second interval the fetch cost decides the real latency."""
+    runtime = _runtime(tmp_path, [], start_at="100",
+                       catchup_every=0.05, reconnect_every=0)
+    asyncio.run(runtime.run(seconds=1.2))
+
+    assert runtime.last_fetch_s is not None, "the fetch was never timed"
+    assert runtime.last_fetch_s >= 0
+
+
+def test_the_client_is_told_not_to_absorb_flood_waits(tmp_path):
+    """Telethon sleeps a flood wait under 60s without raising or logging.
+
+    Measured in production: a 15-second poll ran every 30.4s with nothing in the
+    log, because the wait was taken inside the client. Setting the threshold to
+    zero is what makes the wait an exception the runtime can see and honour.
+    """
+    client = FakeClient([])
+    runtime = _runtime(tmp_path, [], client=client)
+    asyncio.run(runtime.connect())
+
+    assert getattr(client, "flood_sleep_threshold", None) == 0, (
+        "the client will silently swallow flood waits again")
+
+
+def test_how_long_a_fetch_took_is_recorded(tmp_path):
+    """At a 3-second interval the fetch cost decides the real latency."""
+    runtime = _runtime(tmp_path, [], start_at="100",
+                       catchup_every=0.05, reconnect_every=0)
+    asyncio.run(runtime.run(seconds=1.2))
+
+    assert runtime.last_fetch_s is not None, "the fetch was never timed"
+    assert runtime.last_fetch_s >= 0

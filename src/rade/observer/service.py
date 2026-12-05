@@ -648,6 +648,9 @@ class MirrorService:
                     # number that decides how late a signal arrives, so it is
                     # reported rather than assumed from configuration.
                     "poll_interval_s": listener.get("poll_interval_s"),
+                    # What one fetch actually costs. If this is close to or
+                    # above the interval, the interval is not the latency.
+                    "fetch_s": listener.get("fetch_s"),
                 },
             }
 
