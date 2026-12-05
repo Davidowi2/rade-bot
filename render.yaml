@@ -171,8 +171,17 @@ services:
       # refuses anything already stored. It must stay inside
       # MIRROR_MAX_SIGNAL_AGE_S, or a signal fetched by the poll is already
       # stale and nothing is ever copied. The service reports both at startup.
+      #
+      # 15s -> 3s on 2026-12-05 (D3). The poll is the only delivery path that
+      # has ever been observed: delivered_push has read 0 on every measurement,
+      # so the poll interval *is* the latency, and 15s was most of the lag that
+      # filled 19592 6.3s and 19617 15.8s late - 19617 at 1.91 past its own
+      # first target. It is not free: Telegram can answer with a flood wait, so
+      # the listener honours the demanded wait and widens this interval (up to
+      # 60s) until clean fetches walk it back. /healthz reports poll_interval_s,
+      # so the effective interval is observable rather than assumed.
       - key: MIRROR_CATCHUP_EVERY_S
-        value: "15"
+        value: "3"
       - key: MIRROR_RECONNECT_S
         value: "900"
       # Where the very first activation starts. "latest" means: import

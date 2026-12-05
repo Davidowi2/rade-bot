@@ -454,6 +454,32 @@ live service.
 | **B8** honest pin | `requirements-mirror.txt` | pin `pydantic-settings` at the version that actually installs, with the reason in a comment — or drop it if `BaseSettings` is not load-bearing. | `pip install --dry-run -r` resolves with no backtracking |
 | **D6** monitoring | new table + job | write a `service_heartbeat` row every 60 s; alert when `beat_at` is older than 5 minutes. | needs a destination for the alert before it can be built |
 
+#### D3 — shipped: the poll is 3 s, and it slows itself down
+
+`MIRROR_CATCHUP_EVERY_S` 15 → 3. The poll is the only delivery path ever
+observed (`delivered_push` has read 0 on every measurement), so the interval
+*is* the latency: 15 s was most of the lag that filled `19592` 6.3 s and `19617`
+15.8 s late, the latter at 1.91 past its own first target.
+
+It is not free, so it is not a fixed number:
+
+| rule | why |
+|---|---|
+| on a flood wait, sleep exactly the demanded time | polling through it is how a short wait becomes a long ban |
+| then double the interval, never shorter than the wait | the poll adapts instead of repeating the offence |
+| ceiling 60 s | a permanent limit must not turn the poll into a near-reconnect |
+| after 20 clean fetches, halve it | backing off for ever would quietly reinstate the 15 s poll |
+| a flood wait is **not** a connection failure | it must not turn the intake red and page the operator |
+| a flood wait is **not** a delivery | the fetch did not happen, so the stamp must not move |
+
+`/healthz` reports `poll_interval_s`, so the effective interval is observable
+rather than inferred from configuration — the same discipline as B6.
+
+Eleven tests in `tests/test_mirror_listener.py`. The blueprint change tripped
+`test_config_agreement`, which is the guard doing its job: `render.yaml` and
+`scripts/update_render_env.py` both described the interval and only one was
+updated. Both say 3 now.
+
 #### D6 — built differently, and why
 
 The plan above was written before B6 landed, and B6 changed the premise. A

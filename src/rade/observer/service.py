@@ -644,6 +644,10 @@ class MirrorService:
                     "last_success_at": listener.get("last_success_at"),
                     "delivered_push": listener.get("delivered_push"),
                     "delivered_poll": listener.get("delivered_poll"),
+                    # The interval the poll is actually running at. This is the
+                    # number that decides how late a signal arrives, so it is
+                    # reported rather than assumed from configuration.
+                    "poll_interval_s": listener.get("poll_interval_s"),
                 },
             }
 

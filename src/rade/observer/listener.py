@@ -48,10 +48,24 @@ from rade.observer.notify import (
 )
 
 HEARTBEAT_INTERVAL_S = 30.0
-
 #: How soon to try again after a failed reconnect, instead of waiting out the
 #: whole reconnect interval with the intake disconnected.
 RECONNECT_RETRY_DELAY_S = 30.0
+
+#: The slowest the poll will run itself down to after Telegram asks for room.
+#:
+#: A 3-second poll is the delivery path (D3), so it is the thing that decides
+#: how late a signal arrives. But polling through a flood wait extends the ban,
+#: and a poll that backs off for ever would quietly become the 15-second poll
+#: again. This ceiling keeps a rate limit a slowdown rather than an outage.
+DEFAULT_MAX_POLL_INTERVAL_S = 60.0
+
+#: Successful fetches needed before the widened interval is halved back.
+#:
+#: At the 3-second base this is a minute of clean polling per step, so the poll
+#: returns to full speed within a few minutes of a limit clearing instead of
+#: staying slow for the rest of the process's life.
+POLL_RECOVERY_SUCCESSES = 20
 
 #: The default first-activation start point: the newest message in the channel
 #: at the moment of the first connect. Nothing older is imported.
@@ -416,6 +430,10 @@ class Runtime:
         self.delivered_poll = 0
         self._on_new_handler: Any = None
         self._on_edit_handler: Any = None
+        # The interval the poll actually runs at. It starts at the configured
+        # value and only widens when Telegram says the poll is too fast.
+        self.poll_interval = float(self.catchup_every)
+        self._successes_since_flood = 0
 
     def is_current(self) -> bool:
         """Whether this runtime is still the one allowed to write.
@@ -438,6 +456,46 @@ class Runtime:
         if self.last_success_at is None:
             return None
         return max(0.0, (_now() - self.last_success_at).total_seconds())
+
+    @staticmethod
+    def flood_wait_seconds(exc: BaseException) -> float | None:
+        """How long Telegram asked us to wait, if this is a flood wait.
+
+        Duck-typed rather than imported. The listener is driven by fake clients
+        in the tests and must not grow a hard dependency on telethon's error
+        module just to recognise one exception by name.
+        """
+        if "Flood" not in type(exc).__name__:
+            return None
+        try:
+            seconds = float(getattr(exc, "seconds", 0) or 0)
+        except (TypeError, ValueError):
+            seconds = 0.0
+        return max(seconds, 1.0)
+
+    def slow_down(self, wait: float) -> None:
+        """Widen the poll after Telegram asks for room.
+
+        Sleeping the demanded time is the only response that does not extend
+        the ban; polling through it is how a short wait becomes a long one. The
+        interval doubles, is never shorter than the wait itself, and stops at
+        ``DEFAULT_MAX_POLL_INTERVAL_S``.
+        """
+        self._successes_since_flood = 0
+        self.poll_interval = min(DEFAULT_MAX_POLL_INTERVAL_S,
+                                 max(float(wait), self.poll_interval * 2))
+
+    def note_poll_success(self) -> None:
+        """Walk a widened interval back down after sustained clean polling."""
+        if self.poll_interval <= self.catchup_every:
+            return
+        self._successes_since_flood += 1
+        if self._successes_since_flood < POLL_RECOVERY_SUCCESSES:
+            return
+        self._successes_since_flood = 0
+        self.poll_interval = max(float(self.catchup_every),
+                                 self.poll_interval / 2)
+        self.log(f"poll recovered to every {self.poll_interval:.0f}s")
 
     async def deliver(self, handler: Callable[[Any], Any], event: Any) -> dict:
         """Run one push handler, unless this runtime has been superseded.
@@ -775,6 +833,9 @@ class Runtime:
             "reconnect_failed": self.reconnect_failed,
             "last_reconnect_error": self.last_reconnect_error,
             "catchup_every_s": self.catchup_every,
+            # What the poll is actually running at. Wider than catchup_every_s
+            # only while Telegram is asking for room.
+            "poll_interval_s": round(self.poll_interval, 1),
             "reconnect_every_s": self.reconnect_every,
             # Whether the intake is *receiving*, as opposed to merely ticking.
             "last_success_at": (self.last_success_at.isoformat()
@@ -818,25 +879,34 @@ class Runtime:
         try:
             await self.gap_fill()
         except Exception as exc:
-            # One transient error here used to end the run: the exception left
-            # ``run()``, the thread died, and the supervisor started a
-            # replacement that failed the same way. The poll below retries from
-            # the persisted cursor, so the honest answer is to say it failed
-            # and keep the loop alive - the phase turns "degraded", which is
-            # what health reads.
-            detail = f"{type(exc).__name__}: {exc}"
-            self.reconnect_failed = True
-            self.last_reconnect_error = f"first fetch: {detail}"
-            self.errors.append(f"first fetch: {detail}")
-            self.log(f"the first fetch failed ({detail}); the poll will retry "
-                     f"every {self.catchup_every:.0f}s")
+            wait = self.flood_wait_seconds(exc)
+            if wait is not None:
+                # The very first fetch can be refused for being too frequent.
+                # That is not a broken session, so it must not mark the intake
+                # degraded; it widens the interval and lets the loop retry.
+                self.slow_down(wait)
+                self.log(f"Telegram asked the first fetch to wait {wait:.0f}s; "
+                         f"polling every {self.poll_interval:.0f}s")
+            else:
+                # One transient error here used to end the run: the exception
+                # left ``run()``, the thread died, and the supervisor started a
+                # replacement that failed the same way. The poll below retries
+                # from the persisted cursor, so the honest answer is to say it
+                # failed and keep the loop alive - the phase turns "degraded",
+                # which is what health reads.
+                detail = f"{type(exc).__name__}: {exc}"
+                self.reconnect_failed = True
+                self.last_reconnect_error = f"first fetch: {detail}"
+                self.errors.append(f"first fetch: {detail}")
+                self.log(f"the first fetch failed ({detail}); the poll will "
+                         f"retry every {self.poll_interval:.0f}s")
 
         deadline = None if seconds is None else time.monotonic() + seconds
         next_reconnect = time.monotonic() + self.reconnect_every
         next_notify_retry = time.monotonic() + self.notify_retry_every
         next_catchup = time.monotonic() + self.catchup_every
         self.heartbeat(self.phase())
-        self.log(f"listening; poll every {self.catchup_every:.0f}s, "
+        self.log(f"listening; poll every {self.poll_interval:.0f}s, "
                  f"reconnect every {self.reconnect_every:.0f}s; "
                  + ("execution path active, orders are placed from this loop"
                     if getattr(self.listener, "executor", None) is not None else
@@ -859,13 +929,17 @@ class Runtime:
                     # a reconnect succeeds.
                     next_reconnect = time.monotonic() + RECONNECT_RETRY_DELAY_S
             if self.catchup_every > 0 and time.monotonic() >= next_catchup:
-                next_catchup = time.monotonic() + self.catchup_every
+                # Scheduled on the adaptive interval, not the configured one: a
+                # flood wait widens it, and a run of clean fetches narrows it
+                # back. ``catchup_every`` stays the floor and the on/off switch.
+                next_catchup = time.monotonic() + self.poll_interval
                 # The poll is the delivery path when push does not arrive. It is
                 # a plain gap fill, so it is idempotent: the ledger refuses
                 # anything already stored, and a message the push path already
                 # handled is a no-op here.
                 try:
                     filled = await self.gap_fill()
+                    self.note_poll_success()
                     if self.reconnect_failed:
                         # A completed fetch is proof the connection works. The
                         # phase has been "degraded" since the failure, and it
@@ -876,8 +950,21 @@ class Runtime:
                     if filled:
                         self.log(f"poll fetched {len(filled)} message(s): {filled}")
                 except Exception as exc:
-                    self.errors.append(f"poll: {type(exc).__name__}: {exc}")
-                    self.log(f"poll failed: {type(exc).__name__}: {exc}")
+                    wait = self.flood_wait_seconds(exc)
+                    if wait is not None:
+                        # Not a connection fault: Telegram is telling us the
+                        # poll is too fast. Wait exactly as long as it asked,
+                        # then resume on the widened interval. Recording it as
+                        # a failure would turn a rate limit into a red intake.
+                        self.slow_down(wait)
+                        next_catchup = time.monotonic() + wait
+                        self.errors.append(f"poll: flood wait {wait:.0f}s")
+                        self.log(f"Telegram asked the poll to wait {wait:.0f}s; "
+                                 f"polling every {self.poll_interval:.0f}s from "
+                                 f"now on")
+                    else:
+                        self.errors.append(f"poll: {type(exc).__name__}: {exc}")
+                        self.log(f"poll failed: {type(exc).__name__}: {exc}")
             if self.notify_retry_every > 0 and time.monotonic() >= next_notify_retry:
                 next_notify_retry = time.monotonic() + self.notify_retry_every
                 try:

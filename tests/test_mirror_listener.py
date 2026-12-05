@@ -273,7 +273,7 @@ def test_the_poll_can_be_switched_off(tmp_path):
 
 def test_a_poll_that_finds_nothing_is_not_an_error(tmp_path):
     client = FakeClient([msg(1)])
-    runtime = _runtime(tmp_path, [], client=client, start_at="latest",
+    runtime = _runtime(tmp_path, [], client=client, start_at="100",
                        catchup_every=0.05, reconnect_every=0)
     asyncio.run(runtime.run(seconds=1.0))
 
@@ -292,7 +292,7 @@ def test_a_failing_poll_does_not_stop_the_listener(tmp_path):
                     yield message
 
     client = BrokenPollClient([msg(1)])
-    runtime = _runtime(tmp_path, [], client=client, start_at="latest",
+    runtime = _runtime(tmp_path, [], client=client, start_at="100",
                        catchup_every=0.05, reconnect_every=0)
     asyncio.run(runtime.run(seconds=1.0))
 
@@ -1052,3 +1052,293 @@ def test_the_supervisor_backs_off_between_replacements(tmp_path):
             f"{count} -> {len(spawned)}")
     finally:
         supervisor.stop()
+
+
+# ---------------------------------------------------------------------------
+# D3 - the poll interval, and what happens when Telegram says it is too fast
+# ---------------------------------------------------------------------------
+
+class FloodWait(Exception):
+    """Stands in for telethon's FloodWaitError, which is duck-typed on purpose."""
+
+    def __init__(self, seconds: float):
+        super().__init__(f"A wait of {seconds} seconds is required")
+        self.seconds = seconds
+
+
+class FloodingClient(FakeClient):
+    """The boot fetch works; every poll after it is refused with a flood wait."""
+
+    def __init__(self, messages, seconds: float = 30.0):
+        super().__init__(messages)
+        self.seconds = seconds
+        self.flooded = 0
+
+    async def iter_messages(self, entity, **kwargs):
+        self.iter_calls += 1
+        if self.iter_calls == 1:
+            return
+            yield  # pragma: no cover - makes this an async generator
+        self.flooded += 1
+        raise FloodWait(self.seconds)
+
+
+def test_a_flood_wait_slows_the_poll_instead_of_failing_it(tmp_path):
+    """A rate limit is not a broken connection.
+
+    Polling through a flood wait is what turns a short wait into a long ban,
+    and recording it as a connection fault would turn it into a red intake and
+    an alert. It is a slowdown, so it is treated as one.
+    """
+    client = FloodingClient([], seconds=30)
+    runtime = _runtime(tmp_path, [], client=client, start_at="100",
+                       catchup_every=0.05, reconnect_every=0)
+    asyncio.run(runtime.run(seconds=1.2))
+
+    assert client.flooded == 1, "the poll kept hammering through the wait"
+    assert runtime.poll_interval == 30.0, (
+        f"the interval did not widen to the demanded wait: {runtime.poll_interval}")
+    assert runtime.reconnect_failed is False, (
+        "a rate limit was recorded as a connection failure")
+    assert any("flood wait" in e for e in runtime.errors), runtime.errors
+
+
+def test_a_flood_wait_at_boot_does_not_mark_the_intake_degraded(tmp_path):
+    """The first fetch can be refused too, and that is not a broken session."""
+    class FloodOnBoot(FakeClient):
+        async def iter_messages(self, entity, **kwargs):
+            self.iter_calls += 1
+            raise FloodWait(20)
+            yield  # pragma: no cover
+
+    runtime = _runtime(tmp_path, [], client=FloodOnBoot([]), start_at="100",
+                       catchup_every=0.05, reconnect_every=0)
+    asyncio.run(runtime.run(seconds=1.2))
+
+    assert runtime.reconnect_failed is False, (
+        "a flood wait at boot was reported as a failed connection")
+    assert runtime.poll_interval >= 20.0
+
+
+def test_the_interval_is_never_shorter_than_the_demanded_wait(tmp_path):
+    runtime = _runtime(tmp_path, [])
+    runtime.poll_interval = 3.0
+
+    runtime.slow_down(30)
+    assert runtime.poll_interval == 30.0
+
+
+def test_the_interval_doubles_when_the_wait_is_short(tmp_path):
+    runtime = _runtime(tmp_path, [])
+    runtime.poll_interval = 3.0
+
+    runtime.slow_down(1)
+    assert runtime.poll_interval == 6.0
+
+
+def test_the_interval_stops_at_the_ceiling(tmp_path):
+    """A permanent limit must not turn the poll into a near-reconnect."""
+    runtime = _runtime(tmp_path, [])
+    runtime.poll_interval = 50.0
+
+    runtime.slow_down(600)
+    assert runtime.poll_interval == 60.0
+
+
+def test_a_clean_run_walks_the_interval_back_to_the_configured_one(tmp_path):
+    """Backing off for ever would quietly reinstate the 15-second poll."""
+    runtime = _runtime(tmp_path, [])
+    runtime.catchup_every = 3.0
+    runtime.poll_interval = 12.0
+
+    for _ in range(19):
+        runtime.note_poll_success()
+    assert runtime.poll_interval == 12.0, "it narrowed before the evidence did"
+
+    runtime.note_poll_success()
+    assert runtime.poll_interval == 6.0
+
+    for _ in range(20):
+        runtime.note_poll_success()
+    assert runtime.poll_interval == 3.0
+
+
+def test_it_never_narrows_below_the_configured_interval(tmp_path):
+    runtime = _runtime(tmp_path, [])
+    runtime.catchup_every = 3.0
+    runtime.poll_interval = 3.0
+
+    for _ in range(60):
+        runtime.note_poll_success()
+    assert runtime.poll_interval == 3.0
+
+
+def test_an_ordinary_error_is_not_mistaken_for_a_flood_wait():
+    assert Runtime.flood_wait_seconds(ConnectionError("no route")) is None
+    assert Runtime.flood_wait_seconds(TimeoutError()) is None
+    assert Runtime.flood_wait_seconds(FloodWait(45)) == 45.0
+
+
+def test_a_flood_wait_with_no_seconds_still_waits(tmp_path):
+    class Nameless(Exception):
+        pass
+
+    Nameless.__name__ = "FloodWaitError"
+    assert Runtime.flood_wait_seconds(Nameless()) == 1.0
+
+
+def test_a_flood_wait_does_not_count_as_a_delivery(tmp_path):
+    """The fetch did not happen, so the intake stamp must not move."""
+    client = FloodingClient([], seconds=30)
+    runtime = _runtime(tmp_path, [], client=client, start_at="100",
+                       catchup_every=0.05, reconnect_every=0)
+    asyncio.run(runtime.run(seconds=1.2))
+
+    # Only the boot fetch delivered.
+    assert runtime.delivered_poll == 1
+    assert client.flooded == 1
+
+
+# ---------------------------------------------------------------------------
+# D3 - the poll interval, and what happens when Telegram says it is too fast
+# ---------------------------------------------------------------------------
+
+class FloodWait(Exception):
+    """Stands in for telethon's FloodWaitError, which is duck-typed on purpose."""
+
+    def __init__(self, seconds: float):
+        super().__init__(f"A wait of {seconds} seconds is required")
+        self.seconds = seconds
+
+
+class FloodingClient(FakeClient):
+    """The boot fetch works; every poll after it is refused with a flood wait."""
+
+    def __init__(self, messages, seconds: float = 30.0):
+        super().__init__(messages)
+        self.seconds = seconds
+        self.flooded = 0
+
+    async def iter_messages(self, entity, **kwargs):
+        self.iter_calls += 1
+        if self.iter_calls == 1:
+            return
+            yield  # pragma: no cover - makes this an async generator
+        self.flooded += 1
+        raise FloodWait(self.seconds)
+
+
+def test_a_flood_wait_slows_the_poll_instead_of_failing_it(tmp_path):
+    """A rate limit is not a broken connection.
+
+    Polling through a flood wait is what turns a short wait into a long ban,
+    and recording it as a connection fault would turn it into a red intake and
+    an alert. It is a slowdown, so it is treated as one.
+    """
+    client = FloodingClient([], seconds=30)
+    runtime = _runtime(tmp_path, [], client=client, start_at="100",
+                       catchup_every=0.05, reconnect_every=0)
+    asyncio.run(runtime.run(seconds=1.2))
+
+    assert client.flooded == 1, "the poll kept hammering through the wait"
+    assert runtime.poll_interval == 30.0, (
+        f"the interval did not widen to the demanded wait: {runtime.poll_interval}")
+    assert runtime.reconnect_failed is False, (
+        "a rate limit was recorded as a connection failure")
+    assert any("flood wait" in e for e in runtime.errors), runtime.errors
+
+
+def test_a_flood_wait_at_boot_does_not_mark_the_intake_degraded(tmp_path):
+    """The first fetch can be refused too, and that is not a broken session."""
+    class FloodOnBoot(FakeClient):
+        async def iter_messages(self, entity, **kwargs):
+            self.iter_calls += 1
+            raise FloodWait(20)
+            yield  # pragma: no cover
+
+    runtime = _runtime(tmp_path, [], client=FloodOnBoot([]), start_at="100",
+                       catchup_every=0.05, reconnect_every=0)
+    asyncio.run(runtime.run(seconds=1.2))
+
+    assert runtime.reconnect_failed is False, (
+        "a flood wait at boot was reported as a failed connection")
+    assert runtime.poll_interval >= 20.0
+
+
+def test_the_interval_is_never_shorter_than_the_demanded_wait(tmp_path):
+    runtime = _runtime(tmp_path, [])
+    runtime.poll_interval = 3.0
+
+    runtime.slow_down(30)
+    assert runtime.poll_interval == 30.0
+
+
+def test_the_interval_doubles_when_the_wait_is_short(tmp_path):
+    runtime = _runtime(tmp_path, [])
+    runtime.poll_interval = 3.0
+
+    runtime.slow_down(1)
+    assert runtime.poll_interval == 6.0
+
+
+def test_the_interval_stops_at_the_ceiling(tmp_path):
+    """A permanent limit must not turn the poll into a near-reconnect."""
+    runtime = _runtime(tmp_path, [])
+    runtime.poll_interval = 50.0
+
+    runtime.slow_down(600)
+    assert runtime.poll_interval == 60.0
+
+
+def test_a_clean_run_walks_the_interval_back_to_the_configured_one(tmp_path):
+    """Backing off for ever would quietly reinstate the 15-second poll."""
+    runtime = _runtime(tmp_path, [])
+    runtime.catchup_every = 3.0
+    runtime.poll_interval = 12.0
+
+    for _ in range(19):
+        runtime.note_poll_success()
+    assert runtime.poll_interval == 12.0, "it narrowed before the evidence did"
+
+    runtime.note_poll_success()
+    assert runtime.poll_interval == 6.0
+
+    for _ in range(20):
+        runtime.note_poll_success()
+    assert runtime.poll_interval == 3.0
+
+
+def test_it_never_narrows_below_the_configured_interval(tmp_path):
+    runtime = _runtime(tmp_path, [])
+    runtime.catchup_every = 3.0
+    runtime.poll_interval = 3.0
+
+    for _ in range(60):
+        runtime.note_poll_success()
+    assert runtime.poll_interval == 3.0
+
+
+def test_an_ordinary_error_is_not_mistaken_for_a_flood_wait():
+    assert Runtime.flood_wait_seconds(ConnectionError("no route")) is None
+    assert Runtime.flood_wait_seconds(TimeoutError()) is None
+    assert Runtime.flood_wait_seconds(FloodWait(45)) == 45.0
+
+
+def test_a_flood_wait_with_no_seconds_still_waits(tmp_path):
+    class Nameless(Exception):
+        pass
+
+    Nameless.__name__ = "FloodWaitError"
+    assert Runtime.flood_wait_seconds(Nameless()) == 1.0
+
+
+def test_a_flood_wait_does_not_count_as_a_delivery(tmp_path):
+    """The fetch did not happen, so the intake stamp must not move."""
+    client = FloodingClient([], seconds=30)
+    runtime = _runtime(tmp_path, [], client=client, start_at="100",
+                       catchup_every=0.05, reconnect_every=0)
+    asyncio.run(runtime.run(seconds=1.2))
+
+    # Only the boot fetch delivered.
+    assert runtime.delivered_poll == 1
+    assert client.flooded == 1
