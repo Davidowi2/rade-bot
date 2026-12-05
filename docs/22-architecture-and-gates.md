@@ -342,12 +342,24 @@ To specify and then drill:
   listener's state, so a broken listener can be fixed by deploying.
 
   What was given up: Render will no longer restart the service on a stale
-  heartbeat. A hung listener now stays hung until the monitor alerts a human or
-  the listener's own reconnect (`MIRROR_RECONNECT_S`) recovers it. If
-  automatic recovery is wanted back, it has to be an explicit self-restart that
-  does not depend on the health check. **A monitor pointed at `/healthz` is
-  therefore not optional** — with `/livez` as the deploy gate, `/healthz` is
-  the only thing that will tell anyone the intake has died.
+  heartbeat. **A monitor pointed at `/healthz` is still not optional** — with
+  `/livez` as the deploy gate, `/healthz` is the only thing that will tell
+  anyone the intake has died.
+
+  The automatic recovery that was given up is now inside the process instead.
+  `ListenerSupervisor` watches the heartbeat file — not `thread.is_alive()`,
+  because a thread wedged inside an await reports itself alive — and starts a
+  replacement intake when the beat is stale (`MIRROR_LISTENER_STALE_S`,
+  default 180 s) or the thread has exited. Every Telegram call also runs under
+  a deadline (`MIRROR_RPC_TIMEOUT_S`, default 90 s), because Telethon puts none
+  on `connect` or a history fetch and a half-open socket would otherwise pend
+  for ever. Restarts are safe by construction: the cursor is persisted and the
+  ledger suppresses duplicates, so a replacement re-reads at most one poll.
+
+  This was added after the failure it prevents: on 2026-12-04 the listener
+  stopped beating at 17:23:52 and was still "alive" seventeen hours later,
+  while `/livez` answered 200 throughout. See
+  `docs/34-trade-postmortem-and-intake-fixes.md`.
 * **Secrets:** already `sync: false` in the blueprint and read from the
   environment; nothing secret is committed. Confirm the destination's
   credentials follow the same rule before they exist.

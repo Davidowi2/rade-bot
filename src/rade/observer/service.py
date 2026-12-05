@@ -1092,6 +1092,12 @@ def start_listener_if_configured(ledger: Any, log: Any = print,
             allow_history_import=_truthy(os.getenv("MIRROR_ALLOW_HISTORY_IMPORT")),
             notify_retry_every=float(os.getenv("MIRROR_NOTIFY_RETRY_S", "300")),
             catchup_every=float(os.getenv("MIRROR_CATCHUP_EVERY_S", "15")),
+            # A Telegram call that never answers used to park the intake for
+            # ever. The deadline makes it raise; the watchdog replaces a thread
+            # that is wedged somewhere the deadline does not reach.
+            rpc_timeout=float(os.getenv("MIRROR_RPC_TIMEOUT_S", "90")),
+            watchdog_every=float(os.getenv("MIRROR_LISTENER_WATCHDOG_S", "30")),
+            stale_after=float(os.getenv("MIRROR_LISTENER_STALE_S", "180")),
         )
     except Exception as exc:
         handle.error = f"{type(exc).__name__}: {exc}"

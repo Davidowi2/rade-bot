@@ -128,6 +128,11 @@ class FakeBroker:
         self.fail_place = False
         self.fail_close = False
         self.fail_modify = False
+        #: Apply the change but report failure. The real broker did exactly
+        #: this on 2026-12-03: the modification went through and the response
+        #: was a Cloudflare 1015 page, so the SDK answered False while the stop
+        #: was already live and took the position out.
+        self.mislead_modify = False
         self.fail_orders = False
         self.fail_equity = False
         #: A read failure, not an empty account. The two must never be
@@ -243,7 +248,7 @@ class FakeBroker:
                 self._reattach(position, "limit", take_profit)
             else:
                 self._set_level(position.take_profit_id, "limit", float(take_profit))
-        return True
+        return not self.mislead_modify
 
     def close_quantity(self, *, position_id, qty) -> bool:
         self.close_calls.append({"position_id": position_id, "qty": qty})
@@ -2289,3 +2294,38 @@ def test_the_engine_refuses_when_the_market_moved_after_the_size_was_fitted(tmp_
     assert outcome["executed"] is False
     assert broker.place_calls == []
     assert "moved since" in outcome["reason"]
+
+
+def test_a_pin_that_matches_no_account_stops_the_executor():
+    """The SDK's default account is not a substitute for the configured one.
+
+    On 2026-12-05 the pinned id had been removed from the login while two
+    others remained: the running process still held account 1 and a fresh
+    login resolved account 2, with a balance twenty times larger. Falling back
+    silently is how a copier ends up trading an account nobody selected.
+    """
+    gateway = TradeLockerGateway(
+        _FakeClient(), environment="demo",
+        base_url="https://demo.tradelocker.com", confirmed_contract_units=100.0,
+        account_id=2346225, log=lambda line: None)
+
+    spec = gateway.spec()
+
+    assert spec.account_number == 0, "the SDK default was used in its place"
+    assert spec.verified is False
+    reason = spec.unconfirmed_reason or ""
+    assert "2346225" in reason, "the message does not name the missing pin"
+    assert "2509174" in reason, "the message does not say what the broker offers"
+
+
+def test_a_matching_pin_is_honoured():
+    """The refusal above must not break the ordinary case."""
+    gateway = TradeLockerGateway(
+        _FakeClient(), environment="demo",
+        base_url="https://demo.tradelocker.com", confirmed_contract_units=100.0,
+        account_id=2509174, log=lambda line: None)
+
+    spec = gateway.spec()
+
+    assert spec.account_number == 2
+    assert spec.verified

@@ -23,6 +23,7 @@ import asyncio
 import json
 import os
 import signal
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -54,6 +55,23 @@ RECONNECT_RETRY_DELAY_S = 30.0
 #: The default first-activation start point: the newest message in the channel
 #: at the moment of the first connect. Nothing older is imported.
 START_FROM_LATEST = "latest"
+
+#: How long one Telegram call may stay unanswered before it is abandoned.
+#:
+#: Telethon puts no deadline on ``connect``, ``get_entity`` or a history fetch.
+#: A socket that closes under a request leaves the await pending for ever, and
+#: the loop stops beating while the process still serves HTTP. That is what
+#: happened on 2026-12-04: the listener logged "reconnecting" at 17:23:54, the
+#: server closed the connection at 17:25:24, and the thread sat inside that
+#: await until the operator looked - seventeen hours later - while ``/livez``
+#: answered 200 the whole time. A deadline turns that silence into an exception
+#: the loop can retry.
+DEFAULT_RPC_TIMEOUT_S = 90.0
+
+#: How often the supervisor looks at the intake, and how stale the heartbeat
+#: has to be before the thread is replaced.
+DEFAULT_WATCHDOG_EVERY_S = 30.0
+DEFAULT_STALE_AFTER_S = 180.0
 
 
 def _now() -> datetime:
@@ -342,6 +360,9 @@ class Runtime:
     #:
     #: ``0`` disables the poll and leaves push as the only path.
     catchup_every: float = 15.0
+    #: Deadline for one Telegram call. ``0`` disables the deadline, which is
+    #: only useful in tests that drive the runtime by hand.
+    rpc_timeout: float = DEFAULT_RPC_TIMEOUT_S
 
     def __post_init__(self) -> None:
         self.entity = None
@@ -362,11 +383,28 @@ class Runtime:
         self._stop = True
 
     # -- connection -------------------------------------------------------
+    async def _bounded(self, awaitable: Any, what: str) -> Any:
+        """Run one Telegram call under a deadline.
+
+        Without this a half-open socket parks the whole intake inside an await
+        that never returns and never raises, so nothing above it can notice.
+        """
+        if self.rpc_timeout <= 0:
+            return await awaitable
+        try:
+            return await asyncio.wait_for(awaitable, timeout=self.rpc_timeout)
+        except asyncio.TimeoutError:
+            raise RuntimeError(
+                f"{what} did not answer within {self.rpc_timeout:.0f}s"
+            ) from None
+
     async def connect(self) -> None:
-        await self.client.connect()
-        if hasattr(self.client, "is_user_authorized") and not await self.client.is_user_authorized():
+        await self._bounded(self.client.connect(), "connecting to Telegram")
+        if hasattr(self.client, "is_user_authorized") and not await self._bounded(
+                self.client.is_user_authorized(), "checking the Telegram session"):
             raise RuntimeError("Telegram session is not authorised; run the login flow first")
-        self.entity = await self.client.get_entity(self.channel)
+        self.entity = await self._bounded(
+            self.client.get_entity(self.channel), "resolving the channel")
 
     async def latest_message_id(self) -> int:
         """The newest message id in the channel, or 0 when the channel is empty."""
@@ -489,8 +527,17 @@ class Runtime:
         # even though the batch never finished.
         self.listener.defer_cursor_writes = True
         last_beat = 0.0
+        # The fetch is bounded per message rather than per batch: a long
+        # backlog is legitimate and keeps beating the heartbeat from inside the
+        # loop, while a socket that stops answering is not.
+        iterator = self.client.iter_messages(self.entity, **kwargs)
         try:
-            async for message in self.client.iter_messages(self.entity, **kwargs):
+            while True:
+                try:
+                    message = await self._bounded(
+                        iterator.__anext__(), "fetching channel messages")
+                except StopAsyncIteration:
+                    break
                 mid = int(message.id)
                 payload = self._process_safely(message, source="catchup")
                 seen.append(mid)
@@ -510,6 +557,12 @@ class Runtime:
                     self.heartbeat("catching_up")
         finally:
             self.listener.defer_cursor_writes = False
+            aclose = getattr(iterator, "aclose", None)
+            if aclose is not None:
+                try:
+                    await aclose()
+                except Exception:
+                    pass
 
         highest = max(seen) if seen else floor
         if failed:
@@ -590,7 +643,8 @@ class Runtime:
     async def reconnect(self) -> None:
         self.log("reconnecting")
         try:
-            await self.client.disconnect()
+            await self._bounded(self.client.disconnect(),
+                                "disconnecting from Telegram")
         except Exception:
             pass
         await self.connect()
@@ -715,7 +769,8 @@ class Runtime:
         except Exception:
             pass
         try:
-            await self.client.disconnect()
+            await self._bounded(self.client.disconnect(),
+                                "disconnecting from Telegram")
         except Exception:
             pass
         return {
@@ -744,6 +799,120 @@ def install_signal_handlers(runtime: Runtime, loop: asyncio.AbstractEventLoop | 
                 pass
 
 
+class ListenerSupervisor:
+    """Keeps the intake thread running, and replaces it when it stops answering.
+
+    A single thread is not enough. The intake can fail in two shapes that look
+    identical from outside, and neither one raises:
+
+    * it exits - ``runtime.run()`` threw, the exception was logged once, and the
+      thread is gone for the life of the process;
+    * it wedges - an await never returns, so the thread is alive, the heartbeat
+      is frozen, and ``thread.is_alive()`` answers True for ever.
+
+    The second shape is the one that bit: on 2026-12-04 the listener stopped
+    beating at 17:23:52 and was still "alive" seventeen hours later. Watching
+    the heartbeat, not the thread, is what catches it.
+
+    Restarting is safe by construction. The cursor is persisted and the ledger
+    suppresses anything already stored, so a replacement re-reads at most one
+    poll's worth of messages. Nothing here touches the broker.
+    """
+
+    def __init__(self, spawn: Callable[[], Any], *,
+                 heartbeat_path: Path | None,
+                 watchdog_every: float = DEFAULT_WATCHDOG_EVERY_S,
+                 stale_after: float = DEFAULT_STALE_AFTER_S,
+                 log: Callable[[str], None] = print) -> None:
+        self._spawn = spawn
+        self._heartbeat_path = Path(heartbeat_path) if heartbeat_path else None
+        self._watchdog_every = max(1.0, float(watchdog_every))
+        self._stale_after = max(1.0, float(stale_after))
+        self._log = log
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread: Any = None
+        self._spawned_at = _now()
+        self._watchdog: Any = None
+        self.restarts = 0
+
+    # -- lifecycle --------------------------------------------------------
+    def start(self) -> "ListenerSupervisor":
+        with self._lock:
+            self._spawned_at = _now()
+            self._thread = self._spawn()
+        self._watchdog = threading.Thread(
+            target=self._watch, daemon=True, name="mirror-listener-watchdog")
+        self._watchdog.start()
+        return self
+
+    def is_alive(self) -> bool:
+        """Whether the *intake* is running, not whether the supervisor is.
+
+        Monitoring reads this to decide if the process is doing its job, so it
+        must report the worker's state rather than the supervisor's.
+        """
+        thread = self._thread
+        return bool(thread is not None and thread.is_alive())
+
+    def join(self, timeout: float | None = None) -> None:
+        thread = self._thread
+        if thread is not None:
+            thread.join(timeout)
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    # -- watchdog ---------------------------------------------------------
+    def _beat_age(self) -> float | None:
+        """Seconds since the *current* worker last wrote a heartbeat.
+
+        A beat left behind by a previous worker does not count: it is older
+        than this worker's start and would otherwise make a fresh, healthy
+        worker look stale on its first pass.
+        """
+        if self._heartbeat_path is None:
+            return None
+        try:
+            data = json.loads(self._heartbeat_path.read_text(encoding="utf-8"))
+            beat = datetime.fromisoformat(str(data["beat_at"]).replace("Z", "+00:00"))
+        except Exception:
+            return None
+        if beat.tzinfo is None:
+            beat = beat.replace(tzinfo=timezone.utc)
+        if beat < self._spawned_at:
+            return None
+        return max(0.0, (_now() - beat).total_seconds())
+
+    def _watch(self) -> None:
+        while not self._stop.wait(self._watchdog_every):
+            try:
+                self._check()
+            except Exception as exc:  # a watchdog must not die on its own watch
+                self._log(f"intake watchdog error: {type(exc).__name__}: {exc}")
+
+    def _check(self) -> None:
+        with self._lock:
+            since_spawn = (_now() - self._spawned_at).total_seconds()
+            age = self._beat_age()
+            if age is None:
+                # No beat from this worker yet. Give it the grace period the
+                # connect path needs before calling it stuck.
+                age = since_spawn
+            dead = not self.is_alive()
+            if not dead and age <= self._stale_after:
+                return
+            if dead:
+                reason = "the intake thread has exited"
+            else:
+                reason = (f"the intake has not beaten for {age:.0f}s "
+                          f"(limit {self._stale_after:.0f}s)")
+            self._log(f"{reason}; starting a replacement intake thread")
+            self._spawned_at = _now()
+            self._thread = self._spawn()
+            self.restarts += 1
+
+
 def start_listener_thread(*, client_factory: Callable[[], Any], listener: MirrorListener,
                           channel: str, reconnect_every: float = 900.0,
                           heartbeat_path: Path | None = None,
@@ -751,7 +920,11 @@ def start_listener_thread(*, client_factory: Callable[[], Any], listener: Mirror
                           start_at: str | None = None,
                           allow_history_import: bool = False,
                           notify_retry_every: float = 300.0,
-                          catchup_every: float = 15.0) -> "threading.Thread":
+                          catchup_every: float = 15.0,
+                          rpc_timeout: float = DEFAULT_RPC_TIMEOUT_S,
+                          watchdog_every: float = DEFAULT_WATCHDOG_EVERY_S,
+                          stale_after: float = DEFAULT_STALE_AFTER_S,
+                          ) -> "ListenerSupervisor":
     """Run the listener in a daemon thread beside the HTTP service.
 
     Render's free tier offers web services only - there is no free background
@@ -759,8 +932,11 @@ def start_listener_thread(*, client_factory: Callable[[], Any], listener: Mirror
     and unavoidable: a spin-down or restart kills the listener, and it resumes
     from the persisted cursor with the database suppressing duplicates. It is
     not a 24/7 listener and this function does not pretend otherwise.
+
+    What it does promise is that a listener which dies or wedges inside a live
+    process is replaced rather than left there, because a process that answers
+    ``/livez`` while receiving nothing is the failure that is hardest to see.
     """
-    import threading
 
     def _run() -> None:
         loop = asyncio.new_event_loop()
@@ -771,6 +947,7 @@ def start_listener_thread(*, client_factory: Callable[[], Any], listener: Mirror
                 reconnect_every=reconnect_every, heartbeat_path=heartbeat_path, log=log,
                 start_at=start_at, allow_history_import=allow_history_import,
                 notify_retry_every=notify_retry_every, catchup_every=catchup_every,
+                rpc_timeout=rpc_timeout,
             )
             install_signal_handlers(runtime, loop)
             loop.run_until_complete(runtime.run())
@@ -782,6 +959,12 @@ def start_listener_thread(*, client_factory: Callable[[], Any], listener: Mirror
             except Exception:
                 pass
 
-    thread = threading.Thread(target=_run, daemon=True, name="mirror-listener")
-    thread.start()
-    return thread
+    def _spawn() -> "threading.Thread":
+        thread = threading.Thread(target=_run, daemon=True, name="mirror-listener")
+        thread.start()
+        return thread
+
+    return ListenerSupervisor(
+        _spawn, heartbeat_path=heartbeat_path,
+        watchdog_every=watchdog_every, stale_after=stale_after, log=log,
+    ).start()

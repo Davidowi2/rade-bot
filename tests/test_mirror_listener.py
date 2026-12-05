@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import json
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -798,3 +799,112 @@ def test_the_startup_line_says_whether_orders_are_placed(tmp_path):
     assert "read-only" not in said[0], \
         "with an executor the line must not claim there is no write path"
     assert "execution path active" in said[0]
+
+
+class HangingClient(FakeClient):
+    """A client whose fetch never answers and never raises.
+
+    This is the 2026-12-04 shape: the server closed the socket under the
+    request, Telethon's await stayed pending, and the thread sat inside it for
+    seventeen hours while /livez answered 200.
+    """
+
+    async def iter_messages(self, entity, **kwargs):
+        self.iter_calls += 1
+        await asyncio.Event().wait()
+        yield  # pragma: no cover - unreachable, the await never returns
+
+
+def test_a_fetch_that_never_answers_is_abandoned(tmp_path):
+    """No Telegram call may park the intake for ever."""
+    listener = make_listener(tmp_path)
+    runtime = Runtime(client=HangingClient([msg()]), listener=listener,
+                      channel="@source", rpc_timeout=0.05)
+    runtime.entity = "@source"
+
+    started = time.monotonic()
+    with pytest.raises(RuntimeError, match="did not answer"):
+        asyncio.run(runtime.gap_fill())
+    assert time.monotonic() - started < 2.0, "the deadline did not fire"
+
+
+def test_a_connect_that_never_answers_is_abandoned(tmp_path):
+    class HangingConnect(FakeClient):
+        async def connect(self):
+            await asyncio.Event().wait()
+
+    listener = make_listener(tmp_path)
+    runtime = Runtime(client=HangingConnect([msg()]), listener=listener,
+                      channel="@source", rpc_timeout=0.05)
+
+    started = time.monotonic()
+    with pytest.raises(RuntimeError, match="did not answer"):
+        asyncio.run(runtime.connect())
+    assert time.monotonic() - started < 2.0
+
+
+def _wait_until(predicate, timeout=3.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.02)
+    return predicate()
+
+
+def test_the_supervisor_replaces_a_wedged_intake(tmp_path):
+    """A thread that is alive but silent must be replaced, not trusted.
+
+    ``is_alive()`` is True for a wedged thread, which is why the supervisor
+    watches the heartbeat instead.
+    """
+    from rade.observer.listener import ListenerSupervisor
+
+    beat = tmp_path / "beat.json"
+    spawned: list[int] = []
+    release = threading.Event()
+
+    def spawn():
+        spawned.append(1)
+
+        def worker():
+            beat.write_text(json.dumps(
+                {"beat_at": datetime.now(timezone.utc).isoformat()}),
+                encoding="utf-8")
+            release.wait(5)  # alive, but never beats again
+
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+        return thread
+
+    supervisor = ListenerSupervisor(
+        spawn, heartbeat_path=beat, watchdog_every=0.02, stale_after=0.08,
+        log=lambda *_: None).start()
+    try:
+        assert _wait_until(lambda: supervisor.restarts >= 1)
+        assert len(spawned) >= 2, "no replacement was started"
+    finally:
+        supervisor.stop()
+        release.set()
+
+
+def test_the_supervisor_replaces_a_thread_that_exited(tmp_path):
+    from rade.observer.listener import ListenerSupervisor
+
+    spawned: list[int] = []
+
+    def spawn():
+        spawned.append(1)
+        thread = threading.Thread(target=lambda: None, daemon=True)
+        thread.start()
+        thread.join()
+        return thread
+
+    supervisor = ListenerSupervisor(
+        spawn, heartbeat_path=None, watchdog_every=0.02, stale_after=0.08,
+        log=lambda *_: None).start()
+    try:
+        assert _wait_until(lambda: supervisor.restarts >= 1)
+        assert len(spawned) >= 2
+    finally:
+        supervisor.stop()

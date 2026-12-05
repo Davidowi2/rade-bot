@@ -1843,7 +1843,13 @@ class ExecutionEngine:
             # ``stopped`` as well as ``error``: a move that would widen the risk
             # stops management rather than failing, and returning here is what
             # keeps a refused move from being recorded as applied.
-            if outcome.get("error") or outcome.get("stopped"):
+            #
+            # ``waiting`` and ``stop_refused`` are the same kind of answer: the
+            # stop was not moved. Advancing the ladder on either would send
+            # "[TP1 PASSED] the stop moved to X" about a stop that never moved,
+            # and the operator reads those messages as fact.
+            if (outcome.get("error") or outcome.get("stopped")
+                    or outcome.get("waiting") or outcome.get("stop_refused")):
                 # legs_done is deliberately not advanced, so the next pass
                 # retries it; the position stays protected by the stop already
                 # attached.
@@ -2118,18 +2124,43 @@ class ExecutionEngine:
         ok, reason = stop_move_is_risk_reducing(
             side=trade.side, old_stop=old_stop, new_stop=fill, price=reference)
         if not ok:
-            self._transition(
-                trade, leg.label, "stop_move_refused",
+            already = any(
+                item.get("stage") == leg.label
+                and item.get("status") == "stop_move_refused"
+                for item in self.ledger.transitions(trade.trade_id))
+            detail = (
                 f"the {leg.label} stop to {refused_stop:g} was refused: it is behind "
                 f"our fill of {fill:g} and would have closed the trade at a loss. "
                 f"Breakeven is not armable either ({reason}). The stop stays at "
                 f"{old_stop:g} and the position is still managed to the final "
                 f"target {trade.plan.final_target:g}.")
-            self._save(trade)
-            self.log(f"trade {trade.trade_id}: the {leg.label} stop to {refused_stop:g} "
-                     f"was refused (behind our fill {fill:g}); the stop stays at {old_stop:g}")
+            if not already:
+                self._transition(trade, leg.label, "stop_move_refused", detail)
+                self._save(trade)
+                self.log(f"trade {trade.trade_id}: {detail}")
+                self._notify(
+                    trade.trade_id, f"stop:{leg.label}",
+                    f"[STOP NOT MOVED] {leg.label.upper()} passed, but the stop "
+                    f"stays at {old_stop:g}: the level the plan wants ({refused_stop:g}) "
+                    f"is behind our fill of {fill:g}, and breakeven is not armable "
+                    f"({reason}). The position is still OPEN and is still managed "
+                    f"to the final target {trade.plan.final_target:g}.")
             return {"stop_refused": True, "trade_id": trade.trade_id,
                     "leg": leg.label, "stop": old_stop, "reason": reason}
+
+        # Breakeven is only a level, and a level inside the spread is not a
+        # stop. For a long the position is marked at the bid, so a stop at the
+        # fill - which is the ask - is already through the market by one
+        # spread; arming it there means the next tick closes the trade. That
+        # is exactly what happened to 19617: filled 3662.91, the breakeven
+        # stop was refused at that level, and the position was closed at
+        # 3662.77 seventy seconds later while the trader's call ran to TP3.
+        # Waiting for room is the difference between a stop and a market exit.
+        buffer = self._stop_buffer(quote)
+        room = (reference - fill) if trade.side == "buy" else (fill - reference)
+        if buffer > 0 and room < buffer:
+            return self._wait_for_breakeven_room(
+                trade, leg, fill, reference, buffer, room)
 
         try:
             applied = self.broker.modify_position(
@@ -2137,13 +2168,18 @@ class ExecutionEngine:
                 take_profit=self._final_target_of(trade))
         except BrokerError as exc:
             return self._defer_stop(trade, leg, str(exc))
-        if not applied:
-            return self._defer_stop(trade, leg,
-                                    f"the broker refused the breakeven stop at {fill:g}")
 
-        # The broker may round the level to its tick, so the confirmation is
-        # made against one tick rather than to the last decimal place.
-        levels = self._attached_levels(position)
+        # The broker's own levels decide whether the stop is armed, not the
+        # call's boolean. On 2026-12-03 09:31:55 the broker answered the
+        # modification with a Cloudflare 1015 page; the SDK reported failure,
+        # this logged "the broker refused the breakeven stop", and the
+        # position was then closed on that very stop. A refusal that is really
+        # an applied change leaves the manager blind to the stop it is now
+        # exposed to, so the position is re-read before any conclusion.
+        fresh = self._position_for(trade.trade_id)
+        if fresh is None or fresh is POSITIONS_UNREADABLE:
+            fresh = position
+        levels = self._attached_levels(fresh)
         tick = 0.0
         try:
             tick = float(self.broker.spec().tick_size or 0.0)
@@ -2151,6 +2187,10 @@ class ExecutionEngine:
             tick = 0.0
         tolerance = max(1e-6, tick)
         if not levels.known or levels.stop is None or abs(levels.stop - fill) > tolerance:
+            if not applied:
+                return self._defer_stop(
+                    trade, leg,
+                    f"the broker refused the breakeven stop at {fill:g}")
             return self._defer_stop(
                 trade, leg,
                 f"the breakeven stop at {fill:g} was not confirmed by the broker: "
@@ -2176,6 +2216,50 @@ class ExecutionEngine:
             f"is still OPEN and is still managed to the final target "
             f"{trade.plan.final_target:g}.")
         return self._ensure_final_target(trade, position)
+
+    def _stop_buffer(self, quote) -> float:
+        """The smallest distance a stop may sit from the market.
+
+        The spread is the amount the market moves against a position the
+        instant it is opened, so a stop closer than that to the reference price
+        is not protection: it is an exit waiting for the next tick. The tick
+        size is a floor as well, because a broker will not honour a level finer
+        than it quotes.
+        """
+        try:
+            spread = float(quote.ask) - float(quote.bid)
+        except (TypeError, ValueError, AttributeError):
+            spread = 0.0
+        try:
+            tick = float(self.broker.spec().tick_size or 0.0)
+        except Exception:
+            tick = 0.0
+        return max(0.0, spread, tick)
+
+    def _wait_for_breakeven_room(self, trade: ManagedTrade, leg: ExitLeg,
+                                 fill: float, reference: float,
+                                 buffer: float, room: float) -> dict:
+        """Hold a breakeven move until it cannot be triggered by the spread.
+
+        This is a wait, not a refusal: the price is expected to move away from
+        the fill, and the move is applied on the first pass where it has. It
+        does not consume a stop attempt, because a refusal that is only a
+        matter of distance is not the kind of failure the attempt counter is
+        there to escalate.
+        """
+        already = any(
+            item.get("stage") == leg.label and item.get("status") == "stop_waiting"
+            for item in self.ledger.transitions(trade.trade_id))
+        detail = (f"the {leg.label} stop to {fill:g} is not armed yet: the market "
+                  f"is {room:.2f} from it and a stop needs {buffer:.2f} of room. "
+                  f"The stop stays at {trade.current_stop:g} and the position is "
+                  f"still managed to the final target {trade.plan.final_target:g}.")
+        if not already:
+            self._transition(trade, leg.label, "stop_waiting", detail)
+            self._save(trade)
+            self.log(f"trade {trade.trade_id}: {detail}")
+        return {"waiting": True, "trade_id": trade.trade_id, "leg": leg.label,
+                "stop": trade.current_stop, "reason": detail}
 
     def _defer_stop(self, trade: ManagedTrade, leg: ExitLeg, reason: str) -> dict:
         """Record a refused stop move and retry it on the next pass.
