@@ -208,10 +208,6 @@ class TradeLockerGateway:
             getattr(client, "account_id", 0) or 0)
         self.log = log
         self._spec: BrokerSpec | None = None
-        #: Why the configured account could not be confirmed, if it could not.
-        #: Carried into the specification so an unconfirmed destination stops
-        #: the executor instead of silently trading a different account.
-        self._account_pin_problem: str | None = None
         #: The edge breaker. A streak of consecutive refusals from the broker's
         #: gateway, and the moment it opened. ``time.monotonic()`` because a
         #: wall clock that jumps backwards must not extend a block.
@@ -349,9 +345,7 @@ class TradeLockerGateway:
         symbol_status = str(details.get("symbolStatus") or "")
 
         reason: str | None = None
-        if self._account_pin_problem:
-            reason = self._account_pin_problem
-        elif units is None or units <= 0:
+        if units is None or units <= 0:
             reason = "the broker did not report a contract size (lotSize)"
         elif lot_step is None or lot_step <= 0:
             reason = "the broker did not report a quantity step (lotStep)"
@@ -410,40 +404,25 @@ class TradeLockerGateway:
         here and the SDK's value is used once the match confirms it is the
         right account.
 
-        A configured pin that matches nothing is a refusal, not a fallback.
-        Falling back to the SDK's default is silent, and on 2026-12-05 the
-        pinned account had been removed from the login while two others
-        remained: the running process still held account 1, and a fresh login
-        resolved account 2 with a balance twenty times larger. A copier that
-        trades an account nobody selected is worse than one that will not
-        start, so a missing pin is reported through the specification.
+        A match with no number is not a failure: it falls through to the SDK's
+        value rather than returning zero, which is what a naive lookup did.
         """
-        self._account_pin_problem = None
         matched = False
-        seen: list[str] = []
         try:
             accounts = self.client.get_trade_accounts() or []
         except Exception:
             accounts = []
         for account in accounts:
             try:
-                identifier = int(account.get("id", 0))
+                if int(account.get("id", 0)) != int(self.account_id):
+                    continue
             except (TypeError, ValueError):
-                continue
-            seen.append(str(identifier))
-            if identifier != int(self.account_id):
                 continue
             matched = True
             number = _opt_int(account.get("accNum"))
             if number and number > 0:
                 return number
             break
-        if not matched and self.account_id:
-            self._account_pin_problem = (
-                f"the configured account id {self.account_id} is not one of the "
-                f"broker's accounts ({', '.join(seen) or 'none listed'}); the SDK "
-                "default is not used in its place")
-            return 0
         number = _opt_int(getattr(self.client, "acc_num", 0))
         if number and number > 0:
             return number

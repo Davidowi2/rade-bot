@@ -24,6 +24,12 @@ reached TP3 in the trader's channel.
 
 The trader was right twice. The copier lost twice.
 
+The exact close price of `19592` is not recoverable: its order-history read
+returned nothing usable at 00:54 and the ledger recorded no close price. The
+equity delta between the two surrounding risk snapshots (4882.29 → 4877.45)
+puts the loss at **−$4.84**. `19617` closed at 3662.77 from a fill of 3662.91,
+which is **−$0.14**.
+
 ### Cause 1 — the call is already at its first target when it is posted
 
 The channel posted the call and its first target **in the same second**:
@@ -121,30 +127,31 @@ revoked Telegram key from blocking deploys — but it removed the only mechanism
 that used to restart a dead intake, and nothing replaced it. That is the patch
 that did not hold.
 
-### Cause 5 — the account pin no longer resolves
+### Cause 5 — a wrong turn worth recording: the local credentials are not the deployment's
 
-`/api/status` reports `account_number: 1`, `instrument_id: 4231`,
-`route 2019639`. A fresh login today resolves to a **different account**:
+While checking the trades I read the broker from a local script and found two
+accounts — $30.16 and $100,995.55 — neither holding the bot's orders. The
+obvious reading was that the mirror's account had been removed, and this
+document said so for a while.
 
-| account id | accNum | balance | last order in history |
-|---|---|---|---|
-| 2452904 | 1 | **$30.16** | 2026-11-04 |
-| 2509174 | 2 | **$100,995.55** | 2026-11-16 |
+It was wrong. The local `.env` and the deployment do not use the same broker
+login: the account id is `2509174` locally and `2346225` on Render, and the
+passwords differ. The two lists were never the same list.
 
-Neither holds a single order between 2026-11-25 and 2026-12-05, and neither
-carries instrument 4231. The account the mirror traded (configured id
-`2346225`, equity $4,877.45 on 2026-12-03) is **no longer on this login**.
+The deployment's own boot line on the redeploy settles it:
 
-`_resolve_account_number` compares the configured id against the broker's list
-and, when nothing matches, falls through to the SDK's default. That fallback is
-silent. It is why a fresh login now lands on account 2 while the running
-process still holds account 1 — and it means the next deploy would have started
-trading a $100k account with nobody having chosen it.
+```
+pre-trade state readable: equity 4877.24; ...
+sizing equity from the broker at startup: 4877.24
+```
 
-The exact close price of `19592` is not recoverable: its order-history read
-failed at 00:54, and the account that held it is gone. The equity delta between
-the two surrounding risk snapshots (4882.29 → 4877.45) puts the loss at
-**−$4.84**.
+The account is alive, unchanged, and carries the same balance it had on
+2026-12-03. Nothing about the destination was broken.
+
+This is recorded because it nearly produced a confident, wrong conclusion, and
+because a local script that placed orders would have hit a different account
+than the bot. Local broker reads are not evidence about the live account unless
+the credentials are known to match.
 
 ## What changed
 
@@ -170,14 +177,12 @@ the two surrounding risk snapshots (4882.29 → 4877.45) puts the loss at
   the call's boolean. The position is re-read before any conclusion, so a
   rate-limited response can no longer be recorded as a refusal.
 
-**Account pin (`src/rade/execution/gateway.py`)**
+**Account pin (`src/rade/execution/gateway.py`)** — not changed. The concern
+that prompted it (Cause 5) was a misreading; `TLAPI` already refuses to
+construct with an account id the login does not hold, so there was no silent
+fallback to fix.
 
-* A configured account id that matches nothing makes the specification
-  unverified, naming both the missing pin and the ids the broker offers. The
-  executor already refuses to start on an unverified specification, so a
-  removed account stops the copier instead of silently redirecting it.
-
-**Tests** — 720 passing, 11 new. Each new test was checked against the old code
+**Tests** — 718 passing, 9 new. Each new test was checked against the old code
 and fails there:
 
 | test | old behaviour |
@@ -191,19 +196,10 @@ and fails there:
 | `test_a_connect_that_never_answers_is_abandoned` | hangs |
 | `test_the_supervisor_replaces_a_wedged_intake` | no supervisor exists |
 | `test_the_supervisor_replaces_a_thread_that_exited` | no supervisor exists |
-| `test_a_pin_that_matches_no_account_stops_the_executor` | falls back to the SDK default |
-| `test_a_matching_pin_is_honoured` | (control) |
 
 ## Not fixed, and needs a decision
 
-1. **Which account should the copier trade?** `2346225` is gone. The two
-   remaining accounts differ by a factor of 3,300 in balance, and the drawdown
-   and daily-loss floors are fractions of equity, so the choice changes the risk
-   limits by the same factor. This has to be a human decision, and
-   `TRADELOCKER_ACCOUNT_ID` and `MIRROR_DESTINATION_ACCOUNT_ID` both have to be
-   updated to match before the bot is resumed.
-
-2. **Should a call whose first target has already printed be taken at all?**
+1. **Should a call whose first target has already printed be taken at all?**
    Measured: 21.8 % of calls. The copier enters those at or past TP1, with the
    trader's full stop and almost no room to TP3. The ledger sample (55 signals,
    truncated exit history) is too small to say whether skipping them is better
@@ -211,8 +207,21 @@ and fails there:
    next step is to record, at entry, whether TP1 had already been reached, and
    decide from a few weeks of that.
 
-3. **Broker rate limiting.** The Cloudflare 1015 at 09:31:55 is not a one-off:
+2. **Broker rate limiting.** The Cloudflare 1015 at 09:31:55 is not a one-off:
    the manager reads positions, quotes and orders on a 5-second loop. That is
    the traffic that earned the ban, and the ban is what corrupted the stop
    bookkeeping. Reducing the management cadence, or reusing one quote per pass,
    is worth measuring before the bot is left running unattended.
+
+3. **The local `.env` points at a different broker account than the deployment**
+   (`2509174` / `2346225`, different passwords). Read-only investigation is
+   unaffected, but any local script that places or modifies orders would act on
+   a different account from the bot. Either align the file or keep the two
+   explicitly separate.
+
+## What the fix does not do
+
+It does not make a late entry good. If the market is already past TP1 when the
+call arrives, waiting for a spread of room only changes *how* the trade ends,
+not whether it should have been opened. That is item 1 above.
+
