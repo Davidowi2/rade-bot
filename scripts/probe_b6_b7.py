@@ -12,11 +12,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 import tempfile
 import time
 from pathlib import Path
-from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -114,25 +114,50 @@ def probe_b6() -> None:
     age = captured["age"]
     print(f"heartbeat phase      : {state.get('phase')}")
     print(f"heartbeat age        : {age}s (fresh)")
-    print(f"events received      : {state.get('events')}")
+    print(f"last_success_at      : {state.get('last_success_at')}")
+    print(f"intake_age_s         : {state.get('intake_age_s')}")
+    print(f"delivered_push/poll  : {state.get('delivered_push')}/{state.get('delivered_poll')}")
     print(f"errors recorded      : {state.get('errors')}")
 
-    # The service's own rule, called with the attributes it reads.
+    # The service's own rule, against a real service object reading this beat.
+    #
+    # The budget is tightened to 10 s so the probe does not have to run for the
+    # full 300 s default: the code path is identical, only the deadline moves.
+    # Without this the probe would report "green" after 35 s and prove nothing,
+    # which is the trap this whole exercise exists to close.
+    # Evaluate the snapshot, not the live file. Once the runtime is stopped it
+    # writes a final "stopped" beat, and a service pointed at that would report
+    # "listener stopped" - true, but not the finding. The snapshot is the beat
+    # as it looked while the loop was still running and still failing.
+    snapshot = tmp / "beat_snapshot.json"
+    snapshot.write_text(json.dumps(state), encoding="utf-8")
+
     try:
+        os.environ["MIRROR_INTAKE_MAX_AGE_S"] = "10"
         from rade.observer.service import MirrorService
-        stand_in = SimpleNamespace(listener_expected=True, listener_error=None,
-                                   startup_grace_s=0.0)
-        verdict = MirrorService._listener_health(stand_in, {
-            "thread_alive": True, "known": True, "stale": age > 90,
-            "phase": state.get("phase")})
-        print(f"service health rule  : healthy={verdict[0]} ({verdict[1]})")
+        service = MirrorService(ledger, token="probe", heartbeat_path=snapshot,
+                                listener_expected=True)
+        service.started_at = time.time() - 1000
+        status, body = service.route("/healthz", {})
+        listener_body = body["listener"]
+        print(f"service health rule  : HTTP {status} "
+              f"healthy={listener_body['healthy']} ({listener_body['reason']})")
+        red = status == 503
     except Exception as exc:  # pragma: no cover
         print(f"service health rule  : could not be called ({exc})")
+        red = None
 
     print()
-    print("Read: the intake received zero messages and failed every poll, yet the")
-    print("heartbeat is fresh and its phase is 'listening'. A monitor on /healthz")
-    print("would be green throughout.")
+    if red is True:
+        print("Read: the intake received nothing after its first fetch and failed")
+        print("every poll since, and health is RED. The beat is still fresh and")
+        print("still says 'listening' - the beat alone would have been green, so")
+        print("the fetch stamp is what catches it.")
+    elif red is False:
+        print("Read: health is GREEN while every poll fails. The fetch stamp is")
+        print("not being written or not being read - the B6 fix is not working.")
+    else:
+        print("Read: inconclusive - the rule could not be evaluated.")
 
 
 class CountingBroker:
