@@ -25,7 +25,9 @@ from __future__ import annotations
 
 import json
 import math
+import statistics
 import threading
+from collections import deque
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -81,6 +83,10 @@ from rade.observer.mirror_pipeline import (
     event_key,
     text_hash,
 )
+
+#: How many spread readings the stop buffer's floor is taken over. Twenty
+#: management passes is a little over a minute and a half at the default rate.
+SPREAD_SAMPLES = 20
 
 #: How often a throttled broker may be reported. An open breaker refuses every
 #: call for minutes; one line a minute is a signal, one every pass is noise.
@@ -365,6 +371,7 @@ class ExecutionEngine:
                  manage_every_s: float = 5.0,
                  fill_timeout_s: float = 300.0,
                  max_stop_attempts: int = 10,
+                 stop_wait_s: float = 600.0,
                  limits: RiskLimits | None = None,
                  duplicate_window_s: float = 900.0,
                  exit_policy: str = POLICY_HOLD_TO_FINAL,
@@ -385,6 +392,11 @@ class ExecutionEngine:
         #: A refusal caused by the price moving is transient and is retried;
         #: one that persists is not.
         self.max_stop_attempts = int(max_stop_attempts)
+        #: How long a breakeven move may wait for room before it is armed one
+        #: spread behind the fill instead. Waiting is safe but it is not
+        #: protection: with no deadline a wide spread leaves the trade riding
+        #: to the final target on its original stop, which is a full 1R.
+        self.stop_wait_s = float(stop_wait_s)
         #: The pre-trade limits. They gate new orders only; an open trade is
         #: always still managed, because abandoning open risk is worse than
         #: the loss the breaker is trying to cap.
@@ -394,6 +406,10 @@ class ExecutionEngine:
         #: When a rate limit was last reported, so an open breaker produces one
         #: line a minute instead of one every management pass.
         self._rate_limit_logged_at = 0.0
+        #: Recent spreads, for the stop buffer's floor. A single quote can be
+        #: crossed, stale or locked, and the buffer is what decides whether a
+        #: breakeven stop is safe to arm.
+        self._spreads: deque[float] = deque(maxlen=SPREAD_SAMPLES)
         #: How far back to look for the same signal text posted again. The
         #: channel re-posts calls as separate messages, so the id-based
         #: uniqueness constraint cannot catch it. 0 disables the check.
@@ -2198,13 +2214,34 @@ class ExecutionEngine:
         # Waiting for room is the difference between a stop and a market exit.
         buffer = self._stop_buffer(quote)
         room = (reference - fill) if trade.side == "buy" else (fill - reference)
+        level = fill
         if buffer > 0 and room < buffer:
-            return self._wait_for_breakeven_room(
-                trade, leg, fill, reference, buffer, room)
+            waited = self._stop_wait_elapsed_s(trade, leg)
+            if waited < self.stop_wait_s:
+                return self._wait_for_breakeven_room(
+                    trade, leg, fill, reference, buffer, room, waited=waited)
+            # The deadline has passed and the market has not made room. Waiting
+            # for ever is not protection: the trade would ride to the final
+            # target on its original stop, a full 1R away. Arm one spread
+            # BEHIND the fill instead - outside the spread, so the next tick
+            # cannot take it, and a fraction of a point from breakeven rather
+            # than a whole R. If the market later moves away, the next pass
+            # tightens it to exact breakeven.
+            level = (fill - buffer) if trade.side == "buy" else (fill + buffer)
+            detail = (
+                f"the {leg.label} stop waited {waited:.0f}s for room and the market "
+                f"is still only {room:.2f} from the fill, which needs {buffer:.2f}. "
+                f"Arming it one spread behind the fill at {level:g} instead of at "
+                f"breakeven {fill:g}: it cannot be triggered by the spread alone, "
+                f"and the position is still managed to the final target "
+                f"{trade.plan.final_target:g}.")
+            self._transition(trade, leg.label, "stop_armed_behind_fill", detail)
+            self._save(trade)
+            self.log(f"trade {trade.trade_id}: {detail}")
 
         try:
             applied = self.broker.modify_position(
-                position_id=position.id, stop_loss=fill,
+                position_id=position.id, stop_loss=level,
                 take_profit=self._final_target_of(trade))
         except BrokerError as exc:
             return self._defer_stop(trade, leg, str(exc))
@@ -2226,23 +2263,26 @@ class ExecutionEngine:
         except Exception:
             tick = 0.0
         tolerance = max(1e-6, tick)
-        if not levels.known or levels.stop is None or abs(levels.stop - fill) > tolerance:
+        if not levels.known or levels.stop is None or abs(levels.stop - level) > tolerance:
             if not applied:
                 return self._defer_stop(
                     trade, leg,
-                    f"the broker refused the breakeven stop at {fill:g}")
+                    f"the broker refused the breakeven stop at {level:g}")
             return self._defer_stop(
                 trade, leg,
-                f"the breakeven stop at {fill:g} was not confirmed by the broker: "
+                f"the breakeven stop at {level:g} was not confirmed by the broker: "
                 f"it reports {levels.stop!r}")
         applied_stop = float(levels.stop)
 
         trade.current_stop = applied_stop
+        behind = abs(level - fill) > 1e-9
+        place = ("breakeven" if not behind else
+                 f"{applied_stop:g}, one spread behind breakeven {fill:g}")
         self._transition(
             trade, leg.label, "stop_moved_to_breakeven",
             f"the {leg.label} stop to {refused_stop:g} was refused: that level is "
             f"behind our fill of {fill:g} and would have closed the trade at a loss. "
-            f"The stop was moved to breakeven ({applied_stop:g}) instead, and the "
+            f"The stop was moved to {place} instead, and the "
             f"position is still managed to the final target {trade.plan.final_target:g}",
             payload={"refused_stop": refused_stop, "breakeven_stop": applied_stop,
                      "fill_price": fill, "previous_stop": old_stop})
@@ -2252,7 +2292,7 @@ class ExecutionEngine:
             f"[STOP MOVED] {leg.label.upper()}: the stop to {refused_stop:g} was "
             f"refused - that level is behind our fill of {fill:g} and would have "
             f"closed the trade at a loss. The broker-side stop was moved to "
-            f"breakeven ({applied_stop:g}) on position {position.id}. The position "
+            f"{place} on position {position.id}. The position "
             f"is still OPEN and is still managed to the final target "
             f"{trade.plan.final_target:g}.")
         return self._ensure_final_target(trade, position)
@@ -2265,20 +2305,59 @@ class ExecutionEngine:
         is not protection: it is an exit waiting for the next tick. The tick
         size is a floor as well, because a broker will not honour a level finer
         than it quotes.
+
+        The two ways of getting this wrong are not equally bad. Overstating it
+        means the stop waits, which is safe and is now bounded by
+        ``stop_wait_s``. Understating it arms a stop inside the spread, which
+        is what closed 19617 seventy seconds after it filled. So the median of
+        recent readings is used as a FLOOR under the current one, not as a
+        replacement: a locked or crossed quote reporting a spread of zero is
+        covered by the typical spread, while a genuinely wide market still
+        raises the buffer.
         """
         try:
             spread = float(quote.ask) - float(quote.bid)
         except (TypeError, ValueError, AttributeError):
             spread = 0.0
+        if spread > 0 and math.isfinite(spread):
+            self._spreads.append(spread)
+        typical = statistics.median(self._spreads) if self._spreads else 0.0
         try:
             tick = float(self.broker.spec().tick_size or 0.0)
         except Exception:
             tick = 0.0
-        return max(0.0, spread, tick)
+        return max(0.0, typical, spread, tick)
+
+    def _stop_wait_elapsed_s(self, trade: ManagedTrade, leg: ExitLeg) -> float:
+        """How long this leg has been waiting for room, in seconds.
+
+        The first ``stop_waiting`` transition is the start. Zero means this is
+        the first pass that wanted to move the stop, so the deadline has not
+        begun to run yet.
+        """
+        first: datetime | None = None
+        for item in self.ledger.transitions(trade.trade_id):
+            if item.get("stage") != leg.label:
+                continue
+            if item.get("status") != "stop_waiting":
+                continue
+            stamp = item.get("created_at")
+            if not stamp:
+                continue
+            try:
+                at = as_utc(datetime.fromisoformat(str(stamp).replace("Z", "+00:00")))
+            except ValueError:
+                continue
+            if first is None or at < first:
+                first = at
+        if first is None:
+            return 0.0
+        return max(0.0, (datetime.now(timezone.utc) - first).total_seconds())
 
     def _wait_for_breakeven_room(self, trade: ManagedTrade, leg: ExitLeg,
                                  fill: float, reference: float,
-                                 buffer: float, room: float) -> dict:
+                                 buffer: float, room: float,
+                                 waited: float = 0.0) -> dict:
         """Hold a breakeven move until it cannot be triggered by the spread.
 
         This is a wait, not a refusal: the price is expected to move away from
@@ -2292,8 +2371,10 @@ class ExecutionEngine:
             for item in self.ledger.transitions(trade.trade_id))
         detail = (f"the {leg.label} stop to {fill:g} is not armed yet: the market "
                   f"is {room:.2f} from it and a stop needs {buffer:.2f} of room. "
-                  f"The stop stays at {trade.current_stop:g} and the position is "
-                  f"still managed to the final target {trade.plan.final_target:g}.")
+                  f"Waited {waited:.0f}s of {self.stop_wait_s:.0f}s; after that it "
+                  f"is armed one spread behind the fill. The stop stays at "
+                  f"{trade.current_stop:g} and the position is still managed to "
+                  f"the final target {trade.plan.final_target:g}.")
         if not already:
             self._transition(trade, leg.label, "stop_waiting", detail)
             self._save(trade)

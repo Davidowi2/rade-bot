@@ -10,9 +10,20 @@
 # through twenty releases, because the older ones pin pandas==2.1.1 and fight
 # the rest of the set; pip itself warns the resolution is taking too long.
 # 0.56 is the line that runs today, so the bound only removes dead ends.
-python-dotenv>=1.0
+# tradelocker 0.56.2 pins python-dotenv==1.0.0, and pydantic-settings 2.16 needs
+# python-dotenv>=1.2.2. Those two cannot both hold, so with these ranges left
+# open pip resolves the same way on every build: it backtracks pydantic-settings
+# to 2.15.0. That works, but the resolution is a warning on every deploy and
+# nothing in the repository said why - a future reader would find a version
+# lower than the floor asked for and no explanation.
+#
+# Both are pinned to the pair that actually installs, so the build is
+# deterministic and the reason is written down. pydantic-settings cannot simply
+# be dropped: rade.config.settings.BaseSettings is imported by the gateway, the
+# quote provider, the service and the store.
+python-dotenv==1.0.0
 pydantic>=2.6
-pydantic-settings>=2.2
+pydantic-settings==2.15.0
 requests>=2.32
 telethon>=1.36
 tradelocker>=0.56,<0.57

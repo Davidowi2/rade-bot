@@ -86,10 +86,8 @@ TWO_TARGETS = "XAUUSD SELL NOW 3915\nSl : 3925\nTp : 3910\nTp : 3905"
 ONE_TARGET = "XAUUSD SELL NOW 3915\nSl : 3925\nTp : 3910"
 LIMIT = "XAUUSD SELL LIMIT 3915\nSl : 3925\nTp : 3910\nTp : 3905\nTp : 3900"
 
-
 def envelope(text=THREE_TARGETS, *, mid=100, revision=0):
     return MessageEnvelope("@source", mid, revision, NOW, NOW, text)
-
 
 def evaluated(text=THREE_TARGETS, *, mid=100, quote=(3915.0, 3915.0)):
     return evaluate_message(
@@ -99,11 +97,9 @@ def evaluated(text=THREE_TARGETS, *, mid=100, quote=(3915.0, 3915.0)):
         quote=MarketQuote(quote[0], quote[1], NOW),
     )
 
-
 # ---------------------------------------------------------------------------
 # the broker double
 # ---------------------------------------------------------------------------
-
 
 class FakeBroker:
     """A broker that implements the contract and remembers what it was asked."""
@@ -354,7 +350,6 @@ class FakeBroker:
         index = self.position_book.index(position)
         self.position_book[index] = replace(position, **changes)
 
-
 def engine_for(tmp_path, broker=None, *, notifier=None, exit_policy=None, **kwargs):
     ledger = SQLiteIntentLedger(tmp_path / "exec.sqlite")
     broker = broker or FakeBroker()
@@ -365,11 +360,9 @@ def engine_for(tmp_path, broker=None, *, notifier=None, exit_policy=None, **kwar
                             notifier=notifier or RecordingNotifier(),
                             log=lambda line: None, **extra, **kwargs), ledger, broker
 
-
 # ---------------------------------------------------------------------------
 # the guards' preflight
 # ---------------------------------------------------------------------------
-
 
 def test_the_preflight_reports_the_room_left_without_seeding_state(tmp_path):
     """The drawdown and daily breaker must be visible before the first trade.
@@ -393,7 +386,6 @@ def test_the_preflight_reports_the_room_left_without_seeding_state(tmp_path):
     assert room["drawdown_floor"] == pytest.approx(broker.equity() * 0.9665, abs=0.01)
     assert ledger.risk_state() is None, "the preflight must not seed the state"
 
-
 def test_the_reported_room_uses_the_stored_peak_once_there_is_one(tmp_path):
     """A stored high-water mark must be used, not today's equity."""
     broker = FakeBroker()
@@ -407,11 +399,9 @@ def test_the_reported_room_uses_the_stored_peak_once_there_is_one(tmp_path):
     assert room["peak_equity"] == 10_000.0
     assert room["drawdown_floor"] == pytest.approx(10_000.0 * 0.9665, abs=0.01)
 
-
 # ---------------------------------------------------------------------------
 # the ladder policy
 # ---------------------------------------------------------------------------
-
 
 def test_the_confirmed_policy_holds_through_tp1_and_closes_at_tp3():
     """No partial at TP1 or TP2: one stop move, one exit."""
@@ -434,7 +424,6 @@ def test_the_confirmed_policy_holds_through_tp1_and_closes_at_tp3():
     assert plan.legs[1].quantity == pytest.approx(0.03)
     assert plan.legs[1].managed is False
 
-
 def test_the_confirmed_policy_with_two_targets_moves_at_tp1_and_closes_at_tp2():
     plan = build_exit_plan(side="buy", entry=3900, stop=3890,
                            targets=[3910, 3920], size=0.03,
@@ -444,7 +433,6 @@ def test_the_confirmed_policy_with_two_targets_moves_at_tp1_and_closes_at_tp2():
     assert [leg.action for leg in plan.legs] == ["stop_move", "broker_target"]
     assert plan.legs[0].stop_after_value == 3910
 
-
 def test_the_confirmed_policy_with_one_target_invents_no_stop_move():
     plan = build_exit_plan(side="buy", entry=3900, stop=3890,
                            targets=[3910], size=0.03,
@@ -453,7 +441,6 @@ def test_the_confirmed_policy_with_one_target_invents_no_stop_move():
     assert plan.legs[0].action == "broker_target"
     assert plan.legs[0].stop_after_kind == "none"
     assert plan.legs[0].quantity == pytest.approx(0.03)
-
 
 def test_the_earlier_ladder_still_closes_thirds_when_asked_for_by_name():
     plan = build_exit_plan(side="buy", entry=3900, stop=3890,
@@ -470,7 +457,6 @@ def test_the_earlier_ladder_still_closes_thirds_when_asked_for_by_name():
     assert plan.legs[2].managed is False
     assert plan.legs[0].managed and plan.legs[1].managed
 
-
 def test_the_earlier_ladder_still_closes_halves_and_whole_positions():
     halves = build_exit_plan(side="buy", entry=3900, stop=3890,
                              targets=[3910, 3920], size=1.0,
@@ -482,13 +468,11 @@ def test_the_earlier_ladder_still_closes_halves_and_whole_positions():
     assert whole.policy == "one_target"
     assert whole.legs[0].quantity == 1.0
 
-
 def test_an_unknown_exit_policy_is_refused():
     with pytest.raises(LadderError, match="unknown exit policy"):
         build_exit_plan(side="buy", entry=3900, stop=3890, targets=[3910],
                         size=0.03, lot_step=0.01, min_lot=0.01,
                         policy="take-profit-somehow")
-
 
 def test_targets_beyond_the_third_are_ignored_and_recorded():
     plan = build_exit_plan(side="buy", entry=3900, stop=3890,
@@ -498,7 +482,6 @@ def test_targets_beyond_the_third_are_ignored_and_recorded():
     assert plan.ignored_targets == (3940.0, 3950.0)
     assert "ignored" in plan.description()
 
-
 def test_a_third_below_the_broker_minimum_blocks_the_earlier_ladder():
     # 0.02 / 3 rounds down to 0.00, which is below the broker's 0.01.
     with pytest.raises(LadderError, match="below the broker"):
@@ -506,13 +489,11 @@ def test_a_third_below_the_broker_minimum_blocks_the_earlier_ladder():
                         targets=[3910, 3920, 3930], size=0.02,
                         lot_step=0.01, min_lot=0.01, policy="ladder")
 
-
 def test_a_position_below_the_broker_minimum_cannot_be_closed():
     """The confirmed policy has no partials, but the exit still has to be placeable."""
     with pytest.raises(LadderError, match="below the broker"):
         build_exit_plan(side="buy", entry=3900, stop=3890, targets=[3910],
                         size=0.005, lot_step=0.01, min_lot=0.01)
-
 
 def test_the_ladder_never_leaves_quantity_unaccounted_for():
     plan = build_exit_plan(side="buy", entry=3900, stop=3890,
@@ -520,12 +501,10 @@ def test_the_ladder_never_leaves_quantity_unaccounted_for():
                            lot_step=0.01, min_lot=0.01)
     assert sum(leg.quantity for leg in plan.legs) == pytest.approx(0.07)
 
-
 def test_rounding_is_always_down():
     assert round_down_to_step(0.3339, 0.01) == 0.33
     assert round_down_to_step(0.339, 0.01) == 0.33
     assert round_down_to_step(1.0, 0.01) == 1.0
-
 
 def test_a_stop_may_only_move_towards_the_price():
     ok, _ = stop_move_is_risk_reducing(side="buy", old_stop=3890,
@@ -538,7 +517,6 @@ def test_a_stop_may_only_move_towards_the_price():
                                               new_stop=3920, price=3915)
     assert not past and "below the market" in reason
 
-
 def test_a_short_stop_may_only_move_down():
     ok, _ = stop_move_is_risk_reducing(side="sell", old_stop=3925,
                                        new_stop=3915, price=3910)
@@ -550,7 +528,6 @@ def test_a_short_stop_may_only_move_down():
                                          new_stop=3905, price=3910)
     assert not past
 
-
 def test_a_target_is_reached_at_the_price_the_close_would_get():
     # A long is sold at the bid; a short is bought back at the ask.
     assert target_reached(side="buy", target=3910, bid=3910.0, ask=3912.0)
@@ -558,31 +535,25 @@ def test_a_target_is_reached_at_the_price_the_close_would_get():
     assert target_reached(side="sell", target=3910, bid=3908.0, ask=3910.0)
     assert not target_reached(side="sell", target=3910, bid=3908.0, ask=3910.1)
 
-
 # ---------------------------------------------------------------------------
 # the demo gate
 # ---------------------------------------------------------------------------
-
 
 def test_a_live_environment_is_refused():
     with pytest.raises(BrokerRefused, match="non-demo"):
         assert_demo_environment("live", "https://live.tradelocker.com")
 
-
 def test_a_demo_name_pointing_at_the_live_host_is_refused():
     with pytest.raises(BrokerRefused, match="not the demo host"):
         assert_demo_environment("demo", "https://live.tradelocker.com")
 
-
 def test_the_demo_environment_is_accepted():
     assert_demo_environment("demo", "https://demo.tradelocker.com")
-
 
 def test_the_approved_destination_is_accepted():
     assert_destination("demo", "https://demo.tradelocker.com",
                        server="BLBRY", account_id=2346225,
                        expected_server="BLBRY", expected_account_id=2346225)
-
 
 def test_a_wrong_server_is_refused_even_on_the_demo_host():
     with pytest.raises(BrokerRefused, match="approved destination"):
@@ -590,20 +561,17 @@ def test_a_wrong_server_is_refused_even_on_the_demo_host():
                            server="PLEXY", account_id=2346225,
                            expected_server="BLBRY", expected_account_id=2346225)
 
-
 def test_a_wrong_account_is_refused():
     with pytest.raises(BrokerRefused, match="refusing TradeLocker account"):
         assert_destination("demo", "https://demo.tradelocker.com",
                            server="BLBRY", account_id=2509174,
                            expected_server="BLBRY", expected_account_id=2346225)
 
-
 def test_the_destination_guard_still_refuses_a_live_host():
     with pytest.raises(BrokerRefused, match="not the demo host"):
         assert_destination("demo", "https://live.tradelocker.com",
                            server="BLBRY", account_id=2346225,
                            expected_server="BLBRY", expected_account_id=2346225)
-
 
 class _FakeClient:
     """The smallest client the gateway will accept."""
@@ -658,13 +626,11 @@ class _FakeClient:
     def get_all_orders(self, history=False):
         return None
 
-
 def gateway_for(client=None, *, confirmed=100.0, env="demo",
                 base_url="https://demo.tradelocker.com"):
     return TradeLockerGateway(client or _FakeClient(), environment=env,
                               base_url=base_url, confirmed_contract_units=confirmed,
                               log=lambda line: None)
-
 
 def test_the_specification_comes_from_the_broker():
     spec = gateway_for().spec()
@@ -677,18 +643,15 @@ def test_the_specification_comes_from_the_broker():
     assert spec.min_lot == 0.01
     assert spec.max_lot == 50
 
-
 def test_an_unconfirmed_contract_size_leaves_the_specification_unverified():
     spec = gateway_for(confirmed=None).spec()
     assert not spec.verified
     assert "not been confirmed" in spec.unconfirmed_reason
 
-
 def test_a_contract_size_that_disagrees_with_the_broker_is_unconfirmed():
     spec = gateway_for(confirmed=1.0).spec()
     assert not spec.verified
     assert "disagree" in spec.unconfirmed_reason
-
 
 def test_an_absent_position_feed_is_unreadable_not_empty():
     """``None`` is not an empty account.
@@ -699,12 +662,10 @@ def test_an_absent_position_feed_is_unreadable_not_empty():
     with pytest.raises(BrokerError):
         gateway_for().positions()
 
-
 def test_an_absent_order_feed_is_unreadable_not_empty():
     """Same for orders: "cannot tell" must not read as "no order here"."""
     with pytest.raises(BrokerError):
         gateway_for().orders(history=True)
-
 
 def test_a_readable_empty_feed_is_empty():
     class _EmptyFeed(_FakeClient):
@@ -720,13 +681,11 @@ def test_a_readable_empty_feed_is_empty():
     assert gateway.positions() == []
     assert gateway.orders(history=True) == []
 
-
 def test_a_missing_contract_size_blocks_the_specification():
     client = _FakeClient(details={"lotStep": 0.01, "minLot": 0.01, "maxLot": 50})
     spec = gateway_for(client).spec()
     assert not spec.verified
     assert "contract size" in spec.unconfirmed_reason
-
 
 def test_a_closed_symbol_blocks_the_specification():
     client = _FakeClient(details={
@@ -737,13 +696,11 @@ def test_a_closed_symbol_blocks_the_specification():
     assert not spec.verified
     assert "CLOSED" in spec.unconfirmed_reason
 
-
 def test_an_unverified_specification_cannot_place_an_order():
     gateway = gateway_for(confirmed=None)
     with pytest.raises(BrokerRefused, match="not verified"):
         gateway.place_market(qty=0.1, side="buy", stop_loss=3900,
                              take_profit=3920, strategy_id="RADE-x")
-
 
 def test_the_order_carries_the_stop_and_the_final_target():
     client = _FakeClient()
@@ -759,11 +716,9 @@ def test_the_order_carries_the_stop_and_the_final_target():
     assert sent["validity"] == "IOC"
     assert sent["strategy_id"] == "RADE-abc"
 
-
 # ---------------------------------------------------------------------------
 # the engine
 # ---------------------------------------------------------------------------
-
 
 def test_a_limit_signal_is_recorded_as_not_copied(tmp_path):
     engine, ledger, broker = engine_for(tmp_path)
@@ -779,7 +734,6 @@ def test_a_limit_signal_is_recorded_as_not_copied(tmp_path):
     rows = ledger.list_trades()
     assert rows and rows[0]["state"] == STATE_NOT_COPIED
 
-
 def test_an_unverified_broker_specification_blocks_the_order(tmp_path):
     engine, ledger, broker = engine_for(tmp_path, FakeBroker(verified=False))
     outcome = engine.execute(evaluated(), envelope())
@@ -788,7 +742,6 @@ def test_an_unverified_broker_specification_blocks_the_order(tmp_path):
     assert outcome["state"] == STATE_BLOCKED
     assert broker.place_calls == []
     assert "not confirmed" in outcome["reason"]
-
 
 def test_a_market_signal_is_submitted_with_the_correlation_tag(tmp_path):
     engine, _ledger, broker = engine_for(tmp_path)
@@ -803,7 +756,6 @@ def test_a_market_signal_is_submitted_with_the_correlation_tag(tmp_path):
     # The stop and the final target are attached at entry.
     assert call["stop_loss"] == 3925
     assert call["take_profit"] == 3900
-
 
 def test_the_fill_is_only_recorded_when_the_position_exists(tmp_path):
     broker = FakeBroker()
@@ -821,7 +773,6 @@ def test_the_fill_is_only_recorded_when_the_position_exists(tmp_path):
     assert trade.broker_position_id is not None
     assert trade.fill_price == pytest.approx(3915.0)
 
-
 def test_a_rejected_order_is_recorded_as_rejected(tmp_path):
     broker = FakeBroker()
     broker.reject_place = True
@@ -830,7 +781,6 @@ def test_a_rejected_order_is_recorded_as_rejected(tmp_path):
     outcome = engine.execute(evaluated(), envelope())
     assert outcome["executed"] is False
     assert outcome["state"] == STATE_REJECTED
-
 
 def test_an_order_is_never_resubmitted_after_a_restart(tmp_path):
     broker = FakeBroker()
@@ -848,7 +798,6 @@ def test_an_order_is_never_resubmitted_after_a_restart(tmp_path):
 
     assert len(broker.place_calls) == 1, "the order was placed twice"
 
-
 def _managed_trade(result) -> ManagedTrade:
     """A validated trade built from a pipeline result, as execute() would."""
     signal = result.signal
@@ -864,7 +813,6 @@ def _managed_trade(result) -> ManagedTrade:
         targets=signal["take_profits"], plan=plan,
         current_stop=signal["stop_loss"], state=STATE_VALIDATED,
     )
-
 
 def test_an_unreadable_order_feed_does_not_cause_a_second_order(tmp_path):
     """The check that prevents resubmission is the order lookup itself.
@@ -886,7 +834,6 @@ def test_an_unreadable_order_feed_does_not_cause_a_second_order(tmp_path):
     assert len(broker.place_calls) == 1, "an unreadable order feed caused a second order"
     assert outcome.get("retry") is True
     assert "could not be read" in outcome["reason"]
-
 
 def test_reconciliation_leaves_a_trade_alone_when_the_orders_are_unreadable(
         tmp_path):
@@ -912,7 +859,6 @@ def test_reconciliation_leaves_a_trade_alone_when_the_orders_are_unreadable(
     assert ledger.get_trade(trade_id)["state"] == before, \
         "reconciliation concluded 'never submitted' from a read it could not make"
 
-
 def test_a_market_that_crossed_the_stop_since_intake_is_not_submitted(tmp_path):
     """The stop side is a property of the market, so it is re-checked late.
 
@@ -935,7 +881,6 @@ def test_a_market_that_crossed_the_stop_since_intake_is_not_submitted(tmp_path):
     assert "crossed the published stop" in outcome["reason"]
     assert broker.place_calls == []
 
-
 def test_a_submitted_trade_is_reconciled_rather_than_ignored(tmp_path):
     """A trade interrupted between submission and acknowledgement.
 
@@ -956,7 +901,6 @@ def test_a_submitted_trade_is_reconciled_rather_than_ignored(tmp_path):
 
     assert summary["considered"] == 1
     assert ManagedTrade.from_row(ledger.get_trade(trade_id)).state == STATE_OPEN
-
 
 def test_an_open_trade_is_not_re_confirmed_by_the_management_pass(tmp_path):
     """An open trade goes straight to management, not through fill confirmation.
@@ -983,7 +927,6 @@ def test_an_open_trade_is_not_re_confirmed_by_the_management_pass(tmp_path):
     assert len(fills) == 1, "the fill was recorded exactly once"
     assert len([m for m in notifier.sent if "[FILLED]" in m]) == 1
 
-
 def test_confirm_fill_twice_records_the_fill_once(tmp_path):
     """A second confirm_fill on an already-open trade changes nothing.
 
@@ -1006,7 +949,6 @@ def test_confirm_fill_twice_records_the_fill_once(tmp_path):
     assert second.get("filled") is True
     assert second["position_id"] == first["position_id"]
     assert ledger.transitions(trade_id) == transitions_after_first
-
 
 def test_a_broker_close_records_what_took_the_position_out(tmp_path):
     """A position closed by the broker records the price and the level.
@@ -1048,7 +990,6 @@ def test_a_broker_close_records_what_took_the_position_out(tmp_path):
     assert payload["close"]["kind"] == "target"
     assert any("3920" in message for message in notifier.sent)
 
-
 def test_a_close_whose_history_cannot_be_read_still_closes(tmp_path):
     """An unreadable order history must not hold the close hostage.
 
@@ -1075,7 +1016,6 @@ def test_a_close_whose_history_cannot_be_read_still_closes(tmp_path):
     close_rows = [t for t in ledger.transitions(trade_id) if t["stage"] == "close"]
     assert close_rows
     assert "close" not in (close_rows[-1].get("payload") or {})
-
 
 def test_the_deployed_configuration_copies_the_channels_own_call(tmp_path):
     """The numbers actually deployed must admit the channel's real stop width.
@@ -1110,7 +1050,6 @@ def test_the_deployed_configuration_copies_the_channels_own_call(tmp_path):
     assert broker.place_calls[0]["stop_loss"] == pytest.approx(3887.0)
     assert broker.place_calls[0]["take_profit"] == pytest.approx(3865.0)
 
-
 def test_the_earlier_lot_size_is_fitted_down_to_the_ceiling(tmp_path):
     """0.03 lots against a $25 ceiling is now sized down, not refused.
 
@@ -1131,7 +1070,6 @@ def test_the_earlier_lot_size_is_fitted_down_to_the_ceiling(tmp_path):
     assert result.order_intent["size_lots"] == pytest.approx(0.02)
     assert result.order_intent["estimated_stop_risk_before_slippage_and_fees"] \
         == pytest.approx(20.4, abs=0.1)
-
 
 def test_a_trade_opened_but_never_submitted_is_submitted_after_a_restart(tmp_path):
     """The window between open_trade and place_market must not be a dead end.
@@ -1172,7 +1110,6 @@ def test_a_trade_opened_but_never_submitted_is_submitted_after_a_restart(tmp_pat
     after = ManagedTrade.from_row(ledger.get_trade(trade_id))
     assert after.state != STATE_VALIDATED
 
-
 def test_the_management_pass_does_not_submit_the_same_trade_twice(tmp_path):
     """Two threads reaching one unsubmitted trade must still place one order."""
     import threading
@@ -1209,7 +1146,6 @@ def test_the_management_pass_does_not_submit_the_same_trade_twice(tmp_path):
 
     assert len(broker.place_calls) == 1, "concurrent passes placed two orders"
 
-
 def test_tp1_moves_the_stop_to_tp1_and_closes_nothing(tmp_path):
     """The confirmed policy: passing TP1 removes risk, it does not bank profit."""
     broker = FakeBroker()
@@ -1235,7 +1171,6 @@ def test_tp1_moves_the_stop_to_tp1_and_closes_nothing(tmp_path):
     assert trade.legs_done == 1
     assert trade.current_stop == pytest.approx(3910.0)
 
-
 def test_tp2_is_not_an_exit_and_moves_nothing(tmp_path):
     broker = FakeBroker()
     engine, ledger, _ = engine_for(tmp_path, broker)
@@ -1258,7 +1193,6 @@ def test_tp2_is_not_an_exit_and_moves_nothing(tmp_path):
     trade = ManagedTrade.from_row(ledger.get_trade(trade_id))
     assert trade.legs_done == 1
     assert trade.current_stop == pytest.approx(3910.0)
-
 
 def test_the_final_target_closes_the_remainder(tmp_path):
     broker = FakeBroker()
@@ -1290,7 +1224,6 @@ def test_the_final_target_closes_the_remainder(tmp_path):
     trade = ManagedTrade.from_row(ledger.get_trade(trade_id_for(result.event_key)))
     assert trade.state in {STATE_CLOSED, STATE_PARTIAL}
     assert broker.position_book == []
-
 
 def test_a_close_whose_confirming_read_failed_is_not_closed_again(tmp_path):
     """A close that worked but could not be confirmed must not be repeated.
@@ -1334,7 +1267,6 @@ def test_a_close_whose_confirming_read_failed_is_not_closed_again(tmp_path):
     row = ledger.get_trade(trade_id)
     assert row["legs_done"] >= 1, "the close that did happen was never recorded"
 
-
 def _drop_attached_target(broker):
     """Make the position carry no take profit, as a reduction can."""
     from dataclasses import replace
@@ -1343,7 +1275,6 @@ def _drop_attached_target(broker):
     broker.open_book = [o for o in broker.open_book
                         if o.id != position.take_profit_id]
     broker.position_book[0] = replace(position, take_profit_id=None)
-
 
 def test_a_restored_final_target_is_read_back(tmp_path):
     """The target path verifies the broker, as the stop path does."""
@@ -1367,7 +1298,6 @@ def test_a_restored_final_target_is_read_back(tmp_path):
     target_order = levels.get(position.take_profit_id)
     assert target_order is not None, "the position points at no target order"
     assert target_order.price == pytest.approx(3900.0)
-
 
 def test_a_final_target_the_broker_does_not_carry_stops_management(tmp_path):
     """``modify_position`` returning True is not proof the level is attached.
@@ -1403,7 +1333,6 @@ def test_a_final_target_the_broker_does_not_carry_stops_management(tmp_path):
     assert outcome.get("stopped") is True
     assert ManagedTrade.from_row(ledger.get_trade(trade_id)).state == STATE_REVIEW
 
-
 def test_a_trade_in_review_with_a_live_position_still_occupies_the_allowance(tmp_path):
     """A review trade holding a position must count against the position limit.
 
@@ -1432,7 +1361,6 @@ def test_a_trade_in_review_with_a_live_position_still_occupies_the_allowance(tmp
     assert len(broker.place_calls) == 1, \
         "a second position was opened while one was waiting on a human"
 
-
 def test_an_accepted_order_that_never_fills_is_expired_by_the_deployed_loop(tmp_path):
     """A stuck fill must not block the copier forever.
 
@@ -1458,7 +1386,6 @@ def test_an_accepted_order_that_never_fills_is_expired_by_the_deployed_loop(tmp_
     # And it no longer occupies the one-position allowance.
     assert ledger.list_trades(states=ACTIVE_STATES) == []
 
-
 def test_the_earlier_ladder_still_partially_closes_through_the_engine(tmp_path):
     """The earlier policy is still executable end to end, not merely buildable."""
     broker = FakeBroker()
@@ -1478,7 +1405,6 @@ def test_the_earlier_ladder_still_partially_closes_through_the_engine(tmp_path):
     trade = ManagedTrade.from_row(ledger.get_trade(trade_id))
     assert trade.state == STATE_PARTIAL
     assert trade.legs_done == 1
-
 
 def test_a_position_that_no_longer_matches_the_plan_stops_management(tmp_path):
     broker = FakeBroker()
@@ -1505,7 +1431,6 @@ def test_a_position_that_no_longer_matches_the_plan_stops_management(tmp_path):
     assert "expects to close" in outcome["reason"]
     assert broker.close_calls == [], "nothing is closed on a plan that does not match"
 
-
 def test_a_stop_that_would_widen_the_risk_stops_management(tmp_path):
     broker = FakeBroker()
     engine, ledger, _ = engine_for(tmp_path, broker)
@@ -1524,7 +1449,6 @@ def test_a_stop_that_would_widen_the_risk_stops_management(tmp_path):
     assert outcome["stopped"] is True
     assert "widen" in outcome["reason"] or "refused" in outcome["reason"]
 
-
 def test_reconciliation_closes_a_trade_that_ended_while_the_process_was_down(tmp_path):
     broker = FakeBroker()
     engine, ledger, _ = engine_for(tmp_path, broker)
@@ -1539,7 +1463,6 @@ def test_reconciliation_closes_a_trade_that_ended_while_the_process_was_down(tmp
     assert summary["closed"] == 1
     trade = ManagedTrade.from_row(ledger.get_trade(trade_id_for(result.event_key)))
     assert trade.state == STATE_CLOSED
-
 
 def test_a_failed_position_read_does_not_close_an_open_trade(tmp_path):
     """A 429 on /positions must not be read as "the position is gone".
@@ -1573,7 +1496,6 @@ def test_a_failed_position_read_does_not_close_an_open_trade(tmp_path):
     assert summary["closed"] == 0
     assert summary["errors"] == 1
 
-
 def test_a_position_left_behind_by_a_wrong_close_is_reported(tmp_path):
     """The divergence a false close leaves: the ledger says finished, the
     broker still holds the position, and reconciliation cannot see it because
@@ -1596,7 +1518,6 @@ def test_a_position_left_behind_by_a_wrong_close_is_reported(tmp_path):
     assert orphans[0]["trade_id"] == trade.trade_id
     assert orphans[0]["state"] == STATE_CLOSED
 
-
 def test_reconciliation_does_not_write_off_a_trade_it_cannot_read(tmp_path):
     broker = FakeBroker()
     engine, ledger, _ = engine_for(tmp_path, broker)
@@ -1611,7 +1532,6 @@ def test_reconciliation_does_not_write_off_a_trade_it_cannot_read(tmp_path):
     trade = ManagedTrade.from_row(ledger.get_trade(trade_id_for(result.event_key)))
     assert trade.state == STATE_OPEN
 
-
 def test_a_failed_position_read_does_not_block_a_confirmed_fill(tmp_path):
     """The order feed is separate evidence, so a fill is still recorded."""
     broker = FakeBroker()
@@ -1625,7 +1545,6 @@ def test_a_failed_position_read_does_not_block_a_confirmed_fill(tmp_path):
     assert outcome["filled"] is True
     trade = ManagedTrade.from_row(ledger.get_trade(trade_id_for(result.event_key)))
     assert trade.state == STATE_OPEN
-
 
 def test_reconciliation_stops_management_when_the_target_is_not_the_plan(tmp_path):
     broker = FakeBroker()
@@ -1646,7 +1565,6 @@ def test_reconciliation_stops_management_when_the_target_is_not_the_plan(tmp_pat
     assert trade.state == STATE_REVIEW
     assert "final target" in trade.note
 
-
 def test_reconciliation_ignores_positions_this_project_does_not_own(tmp_path):
     broker = FakeBroker()
     engine, ledger, _ = engine_for(tmp_path, broker)
@@ -1658,7 +1576,6 @@ def test_reconciliation_ignores_positions_this_project_does_not_own(tmp_path):
     summary = engine.reconcile()
     assert summary["considered"] == 0
     assert broker.position_book[0].strategy_id is None
-
 
 def test_every_lifecycle_stage_is_recorded_as_a_transition(tmp_path):
     broker = FakeBroker()
@@ -1680,7 +1597,6 @@ def test_every_lifecycle_stage_is_recorded_as_a_transition(tmp_path):
     assert fill["message_id"] == 100
     assert fill["broker_position_id"] is not None
 
-
 def test_copied_is_never_said_before_the_broker_confirms(tmp_path):
     broker = FakeBroker()
     notifier = RecordingNotifier()
@@ -1695,7 +1611,6 @@ def test_copied_is_never_said_before_the_broker_confirms(tmp_path):
     engine.confirm_fill(ManagedTrade.from_row(
         ledger.get_trade(trade_id_for(result.event_key))))
     assert any("FILLED" in text for text in notifier.sent)
-
 
 def test_each_lifecycle_event_gets_its_own_notification(tmp_path):
     broker = FakeBroker()
@@ -1738,13 +1653,11 @@ def test_each_lifecycle_event_gets_its_own_notification(tmp_path):
     kinds = [text.split("]")[0].strip("[") for text in notifier.sent]
     assert "CLOSED" in kinds
 
-
 def test_the_correlation_tag_is_stable_and_bounded():
     key = "a" * 64
     assert trade_id_for(key) == trade_id_for(key)
     assert len(trade_id_for(key)) <= 31
     assert trade_id_for("short") != trade_id_for("short2")
-
 
 def test_a_refused_stop_move_is_retried_before_the_trade_advances(tmp_path):
     """A stop that could not be applied must not be skipped.
@@ -1780,7 +1693,6 @@ def test_a_refused_stop_move_is_retried_before_the_trade_advances(tmp_path):
     assert trade.current_stop == pytest.approx(3910.0)
     assert trade.legs_done == 1
 
-
 def test_the_stop_is_read_from_the_live_order_not_the_entry_snapshot(tmp_path):
     """The entry order's stop is frozen at submission; the live one is elsewhere.
 
@@ -1813,7 +1725,6 @@ def test_the_stop_is_read_from_the_live_order_not_the_entry_snapshot(tmp_path):
     assert broker.order_book[0].stop_loss == pytest.approx(frozen)
     assert levels.take_profit == pytest.approx(3900.0)
 
-
 def test_an_unreadable_open_order_feed_never_confirms_a_stop_move(tmp_path):
     """Unknown is not the same as applied.
 
@@ -1837,7 +1748,6 @@ def test_an_unreadable_open_order_feed_never_confirms_a_stop_move(tmp_path):
     trade = ManagedTrade.from_row(ledger.get_trade(trade_id))
     assert trade.current_stop == pytest.approx(3925.0), "the stop is not recorded as moved"
 
-
 def test_reconciliation_refuses_to_judge_levels_it_cannot_read(tmp_path):
     """After an outage the levels are unknown, and management stops for review.
 
@@ -1858,7 +1768,6 @@ def test_reconciliation_refuses_to_judge_levels_it_cannot_read(tmp_path):
     trade = ManagedTrade.from_row(ledger.get_trade(trade_id))
     assert trade.state == STATE_REVIEW
     assert "could not be read" in trade.note
-
 
 def test_a_fill_beyond_tp1_never_arms_a_losing_stop(tmp_path):
     """A late fill must not turn the trader's TP1 into our stop-loss.
@@ -1898,7 +1807,6 @@ def test_a_fill_beyond_tp1_never_arms_a_losing_stop(tmp_path):
     assert "stop_move_refused" in statuses
     assert "stop_updated" not in statuses, "the losing stop was still armed"
 
-
 def test_a_fill_beyond_the_final_target_stops_before_any_leg(tmp_path):
     """A fill already at the target the trade exists to reach leaves nothing to do."""
     broker = FakeBroker(bid=3915.0, ask=3915.2)
@@ -1924,7 +1832,6 @@ def test_a_fill_beyond_the_final_target_stops_before_any_leg(tmp_path):
     assert broker.close_calls == [], "no leg may run on an exhausted trade"
     assert broker.modify_calls == [], "the stop must not be moved"
 
-
 def test_a_stop_that_keeps_failing_eventually_asks_a_human(tmp_path):
     broker = FakeBroker()
     engine, ledger, _ = engine_for(tmp_path, broker)
@@ -1947,11 +1854,9 @@ def test_a_stop_that_keeps_failing_eventually_asks_a_human(tmp_path):
     assert trade.state == STATE_REVIEW
     assert "still protected" in trade.note
 
-
 # ---------------------------------------------------------------------------
 # the confirmed policy across a restart
 # ---------------------------------------------------------------------------
-
 
 def test_a_stop_move_leg_survives_a_restart(tmp_path):
     """The leg's action is what stops it being read as a full close after a restart."""
@@ -1978,7 +1883,6 @@ def test_a_stop_move_leg_survives_a_restart(tmp_path):
 
     assert outcome["stop_moved"] is True
     assert broker.close_calls == []
-
 
 def test_a_trade_resumes_after_a_restart_and_closes_at_the_final_target(tmp_path):
     broker = FakeBroker()
@@ -2008,7 +1912,6 @@ def test_a_trade_resumes_after_a_restart_and_closes_at_the_final_target(tmp_path
     assert trade.state == STATE_CLOSED
     assert trade.current_stop == pytest.approx(3910.0)
 
-
 def test_the_plan_step_is_preserved_from_the_plan_not_the_trade_row(tmp_path):
     """The lot step used to be read from the wrong place and always came back 0.01."""
     broker = FakeBroker()
@@ -2021,7 +1924,6 @@ def test_the_plan_step_is_preserved_from_the_plan_not_the_trade_row(tmp_path):
     reloaded = ManagedTrade.from_row(ledger.get_trade(trade_id))
     assert reloaded.plan.lot_step == pytest.approx(broker.spec().lot_step)
     assert reloaded.plan.min_lot == pytest.approx(broker.spec().min_lot)
-
 
 def test_manage_counts_a_stop_move_separately_from_a_close(tmp_path):
     broker = FakeBroker()
@@ -2038,7 +1940,6 @@ def test_manage_counts_a_stop_move_separately_from_a_close(tmp_path):
     assert summary["partial"] == 0, "nothing was partially closed"
     assert summary["closed"] == 0
 
-
 # ---------------------------------------------------------------------------
 # the engine's own size check
 # ---------------------------------------------------------------------------
@@ -2047,7 +1948,6 @@ def test_manage_counts_a_stop_move_separately_from_a_close(tmp_path):
 # tests give the two components *different* configuration on purpose, because
 # that is the only way to show the engine is not simply trusting the intent.
 # A matching configuration would pass whether or not the engine checked.
-
 
 def evaluated_fixed(text=THREE_TARGETS, *, lots=0.03, ceiling=50.0, mid=100,
                     quote=(3915.0, 3915.0)):
@@ -2060,7 +1960,6 @@ def evaluated_fixed(text=THREE_TARGETS, *, lots=0.03, ceiling=50.0, mid=100,
         quote=MarketQuote(quote[0], quote[1], NOW),
     )
 
-
 def test_the_engine_sends_the_configured_lot_when_it_is_inside_the_ceiling(tmp_path):
     """The happy path, so the refusals below mean something."""
     engine, _ledger, broker = engine_for(tmp_path, fixed_lots=0.03,
@@ -2069,7 +1968,6 @@ def test_the_engine_sends_the_configured_lot_when_it_is_inside_the_ceiling(tmp_p
 
     assert outcome["executed"] is True
     assert broker.place_calls[0]["qty"] == pytest.approx(0.03)
-
 
 def test_the_engine_refuses_a_size_above_the_configured_maximum(tmp_path):
     """The pipeline sized 0.05; the engine's ceiling is 0.03 and refuses.
@@ -2090,7 +1988,6 @@ def test_the_engine_refuses_a_size_above_the_configured_maximum(tmp_path):
     trade = ManagedTrade.from_row(ledger.get_trade(trade_id_for(result.event_key)))
     assert trade.state == STATE_BLOCKED
 
-
 def test_the_engine_refuses_an_order_over_the_dollar_ceiling(tmp_path):
     """The pipeline allowed $30 against a $50 ceiling; the engine's is $25."""
     engine, _ledger, broker = engine_for(tmp_path, fixed_lots=0.03,
@@ -2101,7 +1998,6 @@ def test_the_engine_refuses_an_order_over_the_dollar_ceiling(tmp_path):
     assert broker.place_calls == []
     assert "exceeds the" in outcome["reason"]
     assert "$30.00" in outcome["reason"]
-
 
 def test_the_engine_refuses_a_size_the_broker_cannot_trade(tmp_path):
     """Risk-fraction mode still has to obey the broker's lot rules."""
@@ -2117,7 +2013,6 @@ def test_the_engine_refuses_a_size_the_broker_cannot_trade(tmp_path):
     assert outcome["executed"] is False
     assert broker.place_calls == []
     assert "below the broker's minimum" in outcome["reason"]
-
 
 def test_the_engine_refuses_a_non_finite_contract_size(tmp_path):
     """The NaN bypass, at the layer that actually sends the order."""
@@ -2135,7 +2030,6 @@ def test_the_engine_refuses_a_non_finite_contract_size(tmp_path):
     assert broker.place_calls == []
     assert "not a set of finite numbers" in outcome["reason"]
 
-
 def test_the_engine_refuses_a_zero_size(tmp_path):
     """A resumed or corrupted intent with no size must not reach the broker."""
     engine, _ledger, broker = engine_for(tmp_path)
@@ -2148,7 +2042,6 @@ def test_the_engine_refuses_a_zero_size(tmp_path):
     # Refused before submission; the reason names the size it was given.
     assert "0.0" in outcome["reason"]
 
-
 def test_the_engine_applies_the_ceiling_in_risk_fraction_mode_too(tmp_path):
     """No fixed lot configured, but a ceiling is: it still binds."""
     engine, _ledger, broker = engine_for(tmp_path, max_trade_risk_usd=25.0)
@@ -2158,11 +2051,9 @@ def test_the_engine_applies_the_ceiling_in_risk_fraction_mode_too(tmp_path):
     assert broker.place_calls == []
     assert "exceeds the" in outcome["reason"]
 
-
 # ---------------------------------------------------------------------------
 # the engine cannot be built without a size rule
 # ---------------------------------------------------------------------------
-
 
 def _build(tmp_path, **kwargs):
     ledger = SQLiteIntentLedger(tmp_path / "exec.sqlite")
@@ -2172,39 +2063,32 @@ def _build(tmp_path, **kwargs):
                            notifier=RecordingNotifier(), log=lambda line: None,
                            **kwargs)
 
-
 def test_the_engine_refuses_to_exist_without_a_fixed_lot(tmp_path):
     """``None`` used to mean "size from equity" - the rule's opposite."""
     with pytest.raises(ValueError, match="fixed_lots is required"):
         _build(tmp_path, fixed_lots=None)
 
-
 def test_the_engine_refuses_to_exist_without_a_ceiling(tmp_path):
     with pytest.raises(ValueError, match="max_trade_risk_usd is required"):
         _build(tmp_path, max_trade_risk_usd=None)
-
 
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf"), 0.0, -0.03])
 def test_the_engine_refuses_a_non_finite_or_non_positive_lot(tmp_path, bad):
     with pytest.raises(ValueError, match="finite positive"):
         _build(tmp_path, fixed_lots=bad)
 
-
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), 0.0])
 def test_the_engine_refuses_a_non_finite_or_non_positive_ceiling(tmp_path, bad):
     with pytest.raises(ValueError, match="finite positive"):
         _build(tmp_path, max_trade_risk_usd=bad)
 
-
 def test_the_engine_refuses_a_size_that_is_not_a_number(tmp_path):
     with pytest.raises(ValueError, match="is not a number"):
         _build(tmp_path, fixed_lots="three")
 
-
 # ---------------------------------------------------------------------------
 # a fitted size is normal; only a size above the maximum is a bug
 # ---------------------------------------------------------------------------
-
 
 def test_the_engine_accepts_a_size_fitted_below_the_maximum(tmp_path):
     """0.01 lots over a 16-point stop is $16 of a $30 budget.
@@ -2226,7 +2110,6 @@ def test_the_engine_accepts_a_size_fitted_below_the_maximum(tmp_path):
     assert outcome["executed"] is True
     assert broker.place_calls[0]["qty"] == pytest.approx(0.01)
 
-
 def test_the_engine_refuses_when_the_market_moved_after_the_size_was_fitted(tmp_path):
     """The size fitted a 12-point stop; by submission the stop is 16 away.
 
@@ -2247,60 +2130,10 @@ def test_the_engine_refuses_when_the_market_moved_after_the_size_was_fitted(tmp_
     assert outcome["executed"] is False
     assert broker.place_calls == []
     assert "moved since" in outcome["reason"]
-
-
-# ---------------------------------------------------------------------------
-# a fitted size is normal; only a size above the maximum is a bug
-# ---------------------------------------------------------------------------
-
-
-def test_the_engine_accepts_a_size_fitted_below_the_maximum(tmp_path):
-    """0.01 lots over a 16-point stop is $16 of a $30 budget.
-
-    The pipeline fitted the order down because 0.02 lots would have risked $32.
-    The engine must send the fitted size, not reject it for not being exactly
-    the configured lot.
-    """
-    text = "XAUUSD SELL NOW 3870\nSl : 3886\nTp : 3860\nTp : 3855"
-    result = evaluated_fixed(text, lots=0.02, ceiling=30.0,
-                             quote=(3870.0, 3870.2))
-    assert result.order_intent["size_lots"] == 0.01
-
-    broker = FakeBroker(bid=3870.0, ask=3870.2)
-    engine, _ledger, _ = engine_for(tmp_path, broker, fixed_lots=0.02,
-                                    max_trade_risk_usd=30.0)
-    outcome = engine.execute(result, envelope(text))
-
-    assert outcome["executed"] is True
-    assert broker.place_calls[0]["qty"] == pytest.approx(0.01)
-
-
-def test_the_engine_refuses_when_the_market_moved_after_the_size_was_fitted(tmp_path):
-    """The size fitted a 12-point stop; by submission the stop is 16 away.
-
-    0.02 lots then risks $32 against a $30 ceiling. The size was computed for a
-    price that no longer exists, so it is refused rather than silently shrunk -
-    the ledger must not claim a size that was never sent.
-    """
-    text = "XAUUSD SELL NOW 3870\nSl : 3882\nTp : 3860\nTp : 3855"
-    result = evaluated_fixed(text, lots=0.02, ceiling=30.0,
-                             quote=(3870.0, 3870.2))
-    assert result.order_intent["size_lots"] == 0.02
-
-    broker = FakeBroker(bid=3866.0, ask=3866.2)
-    engine, _ledger, _ = engine_for(tmp_path, broker, fixed_lots=0.02,
-                                    max_trade_risk_usd=30.0)
-    outcome = engine.execute(result, envelope(text))
-
-    assert outcome["executed"] is False
-    assert broker.place_calls == []
-    assert "moved since" in outcome["reason"]
-
 
 # ---------------------------------------------------------------------------
 # B4 - a throttled broker pauses management instead of failing it
 # ---------------------------------------------------------------------------
-
 
 class ThrottledBroker(FakeBroker):
     """A broker whose breaker can be opened after a trade is already running."""
@@ -2318,14 +2151,12 @@ class ThrottledBroker(FakeBroker):
                 "backing off for 60s before trying again")
         return super().positions()
 
-
 def _open_trade(engine, ledger):
     result = evaluated()
     engine.execute(result, envelope())
     trade_id = trade_id_for(result.event_key)
     engine.confirm_fill(ManagedTrade.from_row(ledger.get_trade(trade_id)))
     return trade_id
-
 
 def test_a_throttled_pass_is_not_counted_as_a_management_error(tmp_path):
     """Nothing about the trade failed, so the trade must not be reported as failed.
@@ -2345,7 +2176,6 @@ def test_a_throttled_pass_is_not_counted_as_a_management_error(tmp_path):
     assert summary["errors"] == 0, "a rate limit was recorded as a trade failure"
     # And the trade is untouched: still open, still protected at the broker.
     assert ManagedTrade.from_row(ledger.get_trade(trade_id)).state == STATE_OPEN
-
 
 def test_a_throttled_pass_stops_instead_of_asking_once_per_trade(tmp_path):
     """The refusal is aimed at the process, not at one position."""
@@ -2369,7 +2199,6 @@ def test_a_throttled_pass_stops_instead_of_asking_once_per_trade(tmp_path):
     assert broker.positions_calls == 1, (
         f"the pass kept asking: {broker.positions_calls} position reads")
 
-
 def test_a_throttled_broker_is_reported_once_a_minute(tmp_path):
     """An open breaker lasts minutes; a line every pass buries the first one."""
     lines: list[str] = []
@@ -2384,7 +2213,6 @@ def test_a_throttled_broker_is_reported_once_a_minute(tmp_path):
 
     reported = [line for line in lines if "throttling" in line]
     assert len(reported) == 1, f"reported {len(reported)} times in a minute"
-
 
 def test_the_throttle_is_reported_again_once_the_window_passes(tmp_path, monkeypatch):
     import rade.execution.engine as engine_module

@@ -17,26 +17,22 @@ from rade.execution.sizing import LotSpec, check_fixed_lot, describe_fixed_lot
 GOLD = LotSpec(contract_units_per_lot=100.0, lot_step=0.01, min_lot=0.01,
                max_lot=50.0)
 
-
 def check(**overrides):
     args = {"lots": 0.03, "spec": GOLD, "stop_distance": 5.0,
             "max_risk_usd": 50.0}
     args.update(overrides)
     return check_fixed_lot(**args)
 
-
 def test_a_valid_lot_is_returned_unchanged():
     lots, reason = check()
     assert reason == ""
     assert lots == pytest.approx(0.03)
-
 
 def test_the_risk_is_the_stop_distance_times_the_size():
     # 0.03 lot x 100 units x 10 price units = $30.
     lots, reason = check(stop_distance=10.0, max_risk_usd=30.0)
     assert reason == ""
     assert lots == pytest.approx(0.03)
-
 
 def test_a_lot_that_is_not_on_the_broker_step_is_refused():
     lots, reason = check(lots=0.035)
@@ -45,18 +41,15 @@ def test_a_lot_that_is_not_on_the_broker_step_is_refused():
     # The reason names the arithmetic, so it can be diagnosed from the ledger.
     assert "0.035" in reason
 
-
 def test_a_lot_below_the_broker_minimum_is_refused():
     lots, reason = check(spec=LotSpec(100.0, 0.01, 0.05, 50.0))
     assert lots is None
     assert "below the broker's minimum" in reason
 
-
 def test_a_lot_above_the_broker_maximum_is_refused_not_clamped():
     lots, reason = check(spec=LotSpec(100.0, 0.01, 0.01, 0.02))
     assert lots is None, "clamping would be a size nobody chose"
     assert "above the broker's maximum" in reason
-
 
 def test_a_missing_ceiling_refuses_every_signal():
     lots, reason = check(max_risk_usd=None)
@@ -66,13 +59,11 @@ def test_a_missing_ceiling_refuses_every_signal():
     # and not a fallback to another sizing mode.
     assert "refused" in reason
 
-
 def test_a_ceiling_that_is_not_positive_refuses_every_signal():
     for value in (0.0, -10.0):
         lots, reason = check(max_risk_usd=value)
         assert lots is None
         assert "must be a positive number" in reason
-
 
 def test_stop_risk_above_the_ceiling_is_refused_not_resized():
     # 0.03 lot x 100 units x 10 = $30 against a $25 ceiling.
@@ -80,36 +71,30 @@ def test_stop_risk_above_the_ceiling_is_refused_not_resized():
     assert lots is None, "the size must not be reduced to fit the ceiling"
     assert "$30.00" in reason and "$25.00" in reason
 
-
 def test_stop_risk_exactly_at_the_ceiling_is_allowed():
     lots, reason = check(stop_distance=10.0, max_risk_usd=30.0)
     assert reason == ""
     assert lots == pytest.approx(0.03)
-
 
 def test_an_unverified_specification_is_refused():
     lots, reason = check(spec=LotSpec(100.0, 0.01, 0.01, 50.0, verified=False))
     assert lots is None
     assert "not verified" in reason
 
-
 def test_an_incomplete_specification_is_refused():
     lots, reason = check(spec=LotSpec(0.0, 0.01, 0.01, 50.0))
     assert lots is None
     assert "incomplete" in reason
-
 
 def test_a_zero_lot_is_refused():
     lots, reason = check(lots=0.0)
     assert lots is None
     assert "not a usable number" in reason
 
-
 def test_a_zero_stop_distance_is_refused():
     lots, reason = check(stop_distance=0.0)
     assert lots is None
     assert "stop distance" in reason
-
 
 def test_the_rule_never_returns_a_different_size():
     """Whatever happens, the answer is the configured lot or nothing."""
@@ -126,12 +111,10 @@ def test_the_rule_never_returns_a_different_size():
         assert lots in (None, pytest.approx(0.03)), case
         assert (lots is None) == bool(reason), case
 
-
 def test_describe_reports_risk_fraction_when_no_lot_is_configured():
     described = describe_fixed_lot(lots=None, max_risk_usd=None)
     assert described["mode"] == "risk_fraction"
     assert described["ready"] is True
-
 
 def test_describe_reports_a_missing_ceiling_as_not_ready():
     described = describe_fixed_lot(lots=0.03, max_risk_usd=None)
@@ -139,13 +122,11 @@ def test_describe_reports_a_missing_ceiling_as_not_ready():
     assert described["ready"] is False
     assert "every signal will be refused" in described["problem"]
 
-
 def test_describe_reports_a_configured_rule_as_ready():
     described = describe_fixed_lot(lots=0.03, max_risk_usd=25.0)
     assert described["ready"] is True
     assert described["problem"] == ""
     assert described["max_trade_risk_usd"] == pytest.approx(25.0)
-
 
 def test_describe_reports_the_stop_width_the_ceiling_can_accommodate():
     """A lot and a ceiling that each look plausible can together refuse everything.
@@ -158,7 +139,6 @@ def test_describe_reports_the_stop_width_the_ceiling_can_accommodate():
                                    contract_units=100.0)
     assert described["max_stop_distance"] == pytest.approx(25.0 / 3.0)
 
-
 def test_the_stop_width_is_absent_when_it_cannot_be_computed():
     assert describe_fixed_lot(lots=0.03, max_risk_usd=25.0)[
         "max_stop_distance"] is None
@@ -166,7 +146,6 @@ def test_the_stop_width_is_absent_when_it_cannot_be_computed():
                                contract_units=100.0)["max_stop_distance"] is None
     assert describe_fixed_lot(lots=0.03, max_risk_usd=25.0,
                                contract_units=0.0)["max_stop_distance"] is None
-
 
 # ---------------------------------------------------------------------------
 # non-finite numbers
@@ -177,7 +156,6 @@ def test_the_stop_width_is_absent_when_it_cannot_be_computed():
 # contract size therefore passed the ceiling check and returned success. These
 # tests exist because "the rule fails closed" was only true for numbers that
 # were numbers.
-
 
 @pytest.mark.parametrize("field,label", [
     ("contract_units_per_lot", "contract units per lot"),
@@ -194,7 +172,6 @@ def test_a_non_finite_spec_value_is_refused_by_name(field, label, bad):
     # The reason names the field, so the operator can fix the right one.
     assert label in reason
 
-
 def test_a_nan_contract_size_cannot_slip_under_the_ceiling():
     """The reported bypass, kept as a test so it cannot come back."""
     spec = LotSpec(contract_units_per_lot=float("nan"), lot_step=0.01,
@@ -202,7 +179,6 @@ def test_a_nan_contract_size_cannot_slip_under_the_ceiling():
     lots, reason = check(spec=spec, max_risk_usd=25.0)
     assert lots is None
     assert "not a set of finite numbers" in reason
-
 
 def test_a_nan_lot_step_is_refused_rather_than_raising():
     """``round(nan)`` raises ValueError; the check must not get that far."""
@@ -212,7 +188,6 @@ def test_a_nan_lot_step_is_refused_rather_than_raising():
     assert lots is None
     assert "not a set of finite numbers" in reason
 
-
 def test_a_step_that_overflows_the_ratio_is_refused_not_raised():
     """A finite step can still overflow ``lots / step`` into infinity."""
     spec = LotSpec(contract_units_per_lot=100.0, lot_step=1e-320,
@@ -221,13 +196,11 @@ def test_a_step_that_overflows_the_ratio_is_refused_not_raised():
     assert lots is None
     assert "not representable" in reason
 
-
 @pytest.mark.parametrize("bad", [float("nan"), float("inf")])
 def test_a_non_finite_lot_is_refused(bad):
     lots, reason = check(lots=bad)
     assert lots is None
     assert "not a usable number" in reason
-
 
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
 def test_a_non_finite_stop_distance_is_refused(bad):
@@ -235,13 +208,11 @@ def test_a_non_finite_stop_distance_is_refused(bad):
     assert lots is None
     assert "stop distance" in reason
 
-
 @pytest.mark.parametrize("bad", [float("nan"), float("inf")])
 def test_a_non_finite_ceiling_is_refused(bad):
     lots, reason = check(max_risk_usd=bad)
     assert lots is None
     assert "positive number" in reason
-
 
 @pytest.mark.parametrize("bad", [float("nan"), float("inf")])
 def test_a_non_finite_configured_lot_is_not_ready(bad):
@@ -249,12 +220,10 @@ def test_a_non_finite_configured_lot_is_not_ready(bad):
     assert described["ready"] is False
     assert "not a usable number" in described["problem"]
 
-
 def test_an_infinite_ceiling_is_not_ready():
     described = describe_fixed_lot(lots=0.03, max_risk_usd=float("inf"))
     assert described["ready"] is False
     assert "positive number" in described["problem"]
-
 
 def test_a_non_finite_number_never_returns_a_size():
     """The rule's one invariant, extended to the numbers that compare false."""
@@ -265,11 +234,9 @@ def test_a_non_finite_number_never_returns_a_size():
             assert lots is None, (field, bad)
             assert reason, (field, bad)
 
-
 # ---------------------------------------------------------------------------
 # import order
 # ---------------------------------------------------------------------------
-
 
 def test_the_pipeline_can_be_the_first_module_imported():
     """``import rade.observer.mirror_pipeline`` must work on its own.
@@ -299,8 +266,6 @@ def test_the_pipeline_can_be_the_first_module_imported():
     )
     assert result.returncode == 0, result.stderr
 
-
-
 def test_describe_reports_the_widest_stop_the_copier_can_actually_take():
     """A wide stop is fitted down to the broker's minimum lot, not refused.
 
@@ -314,30 +279,6 @@ def test_describe_reports_the_widest_stop_the_copier_can_actually_take():
 
     assert described["max_stop_distance"] == pytest.approx(15.0)
     assert described["widest_stop_distance"] == pytest.approx(30.0)
-
-
-def test_the_widest_stop_is_absent_when_the_minimum_lot_is_unknown():
-    """Better an empty field than a number derived from a guessed lot floor."""
-    described = describe_fixed_lot(lots=0.02, max_risk_usd=30.0,
-                                   contract_units=100.0)
-
-    assert described["widest_stop_distance"] is None
-
-
-def test_describe_reports_the_widest_stop_the_copier_can_actually_take():
-    """A wide stop is fitted down to the broker's minimum lot, not refused.
-
-    0.02 lots is the cap, so only 15 points fit at that size. But the order is
-    fitted down to 0.01 lots, which carries a 30-point stop inside the same $30.
-    Reporting only the first number would understate the range by half, and it
-    is the range that decides whether a signal is copied or refused.
-    """
-    described = describe_fixed_lot(lots=0.02, max_risk_usd=30.0,
-                                   contract_units=100.0, min_lot=0.01)
-
-    assert described["max_stop_distance"] == pytest.approx(15.0)
-    assert described["widest_stop_distance"] == pytest.approx(30.0)
-
 
 def test_the_widest_stop_is_absent_when_the_minimum_lot_is_unknown():
     """Better an empty field than a number derived from a guessed lot floor."""

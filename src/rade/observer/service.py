@@ -1243,6 +1243,11 @@ def start_executor_if_configured(ledger: Any, log: Any = print) -> "ExecutorHand
             log=log,
             manage_every_s=float(os.getenv("MIRROR_MANAGE_EVERY_S", "5")),
             fill_timeout_s=float(os.getenv("MIRROR_FILL_TIMEOUT_S", "300")),
+            # How long a breakeven move may wait for room before it is armed one
+            # spread behind the fill. Waiting for ever is not protection: the
+            # trade would ride to the final target on its original stop, a full
+            # 1R away, for as long as the spread stayed wide.
+            stop_wait_s=float(os.getenv("MIRROR_STOP_WAIT_S", "600")),
             limits=RiskLimits.from_env(),
             duplicate_window_s=float(os.getenv("MIRROR_DUPLICATE_WINDOW_S", "900")),
             # The engine applies the same size rule to the order it is about to

@@ -16,8 +16,11 @@ The first live loss was the second of these: a trade closed at 3777.99 by
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 import pytest
 
+from rade.execution.broker import BrokerQuote
 from rade.execution.engine import ManagedTrade, trade_id_for
 
 from tests.test_execution import (  # noqa: F401 - fixtures live with the engine tests
@@ -27,7 +30,6 @@ from tests.test_execution import (  # noqa: F401 - fixtures live with the engine
     envelope,
     evaluated,
 )
-
 
 def _open_late_short(tmp_path, broker):
     """A short that fills below the published entry, as a late copier does.
@@ -45,7 +47,6 @@ def _open_late_short(tmp_path, broker):
     trade = ManagedTrade.from_row(ledger.get_trade(trade_id))
     engine.confirm_fill(trade)
     return engine, ledger, trade_id, trade
-
 
 def test_a_stop_behind_our_fill_is_never_armed(tmp_path):
     """The stop must not be moved to a level that closes the trade at a loss.
@@ -79,7 +80,6 @@ def test_a_stop_behind_our_fill_is_never_armed(tmp_path):
     stages = [(t.get("stage"), t.get("status")) for t in ledger.transitions(trade_id)]
     assert ("tp1", "stop_moved_to_breakeven") in stages
 
-
 def test_when_breakeven_is_unreachable_the_published_stop_stays(tmp_path):
     """The price has already gone through our fill: there is no scratch left.
 
@@ -104,7 +104,6 @@ def test_when_breakeven_is_unreachable_the_published_stop_stays(tmp_path):
     stages = [(t.get("stage"), t.get("status")) for t in ledger.transitions(trade_id)]
     assert ("tp1", "stop_move_refused") in stages
 
-
 def test_the_losing_stop_is_recorded_with_its_reason(tmp_path):
     """The refusal is in the ledger, so a human can see why the stop moved."""
     broker = FakeBroker()
@@ -117,7 +116,6 @@ def test_the_losing_stop_is_recorded_with_its_reason(tmp_path):
     assert notes, "the move is recorded"
     assert "behind our fill" in notes[0]
     assert "3910" in notes[0] and "breakeven" in notes[0]
-
 
 def test_the_notification_says_the_position_is_still_open(tmp_path):
     """A stop move must not read like a close. It is the opposite of a close."""
@@ -136,7 +134,6 @@ def test_the_notification_says_the_position_is_still_open(tmp_path):
     assert tp1, "the TP1 message was sent"
     assert "still OPEN" in tp1[0]
     assert "$" in tp1[0], "the message states the risk in dollars"
-
 
 def test_the_brokers_take_profit_closes_the_final_leg(tmp_path):
     """At the final target the broker closes it; the manager must not also close.
@@ -168,7 +165,6 @@ def test_the_brokers_take_profit_closes_the_final_leg(tmp_path):
     stages = [(t.get("stage"), t.get("status")) for t in ledger.transitions(trade_id)]
     assert ("tp3", "target_reached") in stages
 
-
 def test_the_manager_takes_over_only_after_the_broker_has_not_filled(tmp_path):
     """A take profit that does not fill is bounded, not waited on forever."""
     broker = FakeBroker()
@@ -188,7 +184,6 @@ def test_the_manager_takes_over_only_after_the_broker_has_not_filled(tmp_path):
     stages = [(t.get("stage"), t.get("status")) for t in ledger.transitions(trade_id)]
     assert ("tp3", "target_takeover") in stages
 
-
 def test_breakeven_is_not_armed_inside_the_spread(tmp_path):
     """A stop a few ticks from the mark is a market exit, not a stop.
 
@@ -217,7 +212,6 @@ def test_breakeven_is_not_armed_inside_the_spread(tmp_path):
     assert ("tp1", "stop_waiting") in stages
     assert ("tp1", "stop_moved_to_breakeven") not in stages
 
-
 def test_the_wait_ends_when_the_market_makes_room(tmp_path):
     """Waiting is not a refusal: once there is a spread of room it is armed."""
     broker = FakeBroker()
@@ -233,7 +227,6 @@ def test_the_wait_ends_when_the_market_makes_room(tmp_path):
 
     assert broker.modify_calls, "the stop was never armed once there was room"
     assert broker.modify_calls[0]["stop_loss"] == pytest.approx(3909.0)
-
 
 def test_a_modification_that_reports_failure_but_applied_is_recorded(tmp_path):
     """The broker's levels decide, not the call's boolean.
@@ -259,145 +252,146 @@ def test_a_modification_that_reports_failure_but_applied_is_recorded(tmp_path):
     after = ManagedTrade.from_row(ledger.get_trade(trade_id))
     assert after.current_stop == pytest.approx(3909.0)
 
+def test_waiting_is_not_reported_as_a_stop_that_moved(tmp_path):
+    """A leg that has not been applied must not advance the ladder.
 
-def test_breakeven_is_not_armed_inside_the_spread(tmp_path):
-    """A stop a few ticks from the mark is a market exit, not a stop.
-
-    Trade 19617 is the case: filled at 3662.91, the breakeven stop was armed at
-    that level while the bid was 3662.95 - four hundredths away - and the next
-    tick closed the position at 3662.77, seventy seconds after entry. The
-    trader's call then ran to TP3. A level that close is not protection, so the
-    move waits for room instead of arming it.
+    The operator reads "[TP1 PASSED] the stop moved to X" as fact. Sending it
+    when the move is still waiting for room would describe a stop that does not
+    exist at the broker.
     """
     broker = FakeBroker()
     engine, ledger, trade_id, trade = _open_late_short(tmp_path, broker)
 
-    # Our fill is 3909.0. The ask is 3908.95: five hundredths of room, while
-    # the spread is twenty. The level is on the right side of the market, so
-    # the old code armed it.
+    broker.bid, broker.ask = 3908.75, 3908.95
+    engine.manage_trade(ManagedTrade.from_row(ledger.get_trade(trade_id)))
+
+    after = ManagedTrade.from_row(ledger.get_trade(trade_id))
+    assert after.legs_done == 0, "the ladder advanced on a move that did not happen"
+    assert not any("TP1 PASSED" in text for text in engine.notifier.sent)
+
+def test_a_refused_stop_says_so_instead_of_claiming_a_move(tmp_path):
+    """The refusal has its own message, and it is sent once."""
+    broker = FakeBroker()
+    engine, ledger, trade_id, _ = _open_late_short(tmp_path, broker)
+
+    broker.bid, broker.ask = 3909.4, 3909.8
+    engine.manage_trade(ManagedTrade.from_row(ledger.get_trade(trade_id)))
+    engine.manage_trade(ManagedTrade.from_row(ledger.get_trade(trade_id)))
+
+    assert not any("TP1 PASSED" in text for text in engine.notifier.sent)
+    refused = [text for text in engine.notifier.sent if "STOP NOT MOVED" in text]
+    assert len(refused) == 1, "the refusal was announced more than once"
+    assert "still OPEN" in refused[0]
+    after = ManagedTrade.from_row(ledger.get_trade(trade_id))
+    assert after.legs_done == 0
+    assert after.current_stop == pytest.approx(3925.0)
+
+# ---------------------------------------------------------------------------
+# D2 - the wait has a deadline, and what happens when it passes
+# ---------------------------------------------------------------------------
+
+def test_the_wait_gives_up_after_the_deadline(tmp_path):
+    """Waiting is safe but it is not protection.
+
+    With no deadline a wide spread leaves the stop where the plan put it - a
+    full 1R away - for as long as the spread stays wide. After the deadline the
+    stop is armed one spread behind the fill: outside the spread, so the next
+    tick cannot take it, and a fraction of a point from breakeven rather than a
+    whole R.
+    """
+    broker = FakeBroker()
+    engine, ledger, trade_id, trade = _open_late_short(tmp_path, broker)
+    engine.stop_wait_s = 0.0          # the deadline has already passed
+
+    # Five hundredths of room against a twenty-hundredths spread.
     broker.bid, broker.ask = 3908.75, 3908.95
     outcome = engine.manage_trade(ManagedTrade.from_row(ledger.get_trade(trade_id)))
 
-    assert broker.modify_calls == [], "a stop inside the spread was armed"
-    assert outcome.get("waiting") is True
+    assert broker.modify_calls, "the stop was never armed"
+    armed = broker.modify_calls[0]["stop_loss"]
+    buffer = 3908.95 - 3908.75
+    # A short's stop sits above the fill; "behind" it is a fraction of a point.
+    assert armed == pytest.approx(trade.fill_price + buffer), (
+        f"armed at {armed}, expected one spread behind the fill of {trade.fill_price}")
+    assert armed > trade.fill_price, "the stop went to a losing level on the wrong side"
+    assert outcome.get("waiting") is not True
+
+    stages = [(t.get("stage"), t.get("status")) for t in ledger.transitions(trade_id)]
+    assert ("tp1", "stop_armed_behind_fill") in stages
     after = ManagedTrade.from_row(ledger.get_trade(trade_id))
-    assert after.current_stop == pytest.approx(3925.0), "the published stop stays"
+    assert after.current_stop == pytest.approx(armed)
     assert after.state == "open"
 
-    stages = [(t.get("stage"), t.get("status")) for t in ledger.transitions(trade_id)]
-    assert ("tp1", "stop_waiting") in stages
-    assert ("tp1", "stop_moved_to_breakeven") not in stages
-
-
-def test_the_wait_ends_when_the_market_makes_room(tmp_path):
-    """Waiting is not a refusal: once there is a spread of room it is armed."""
+def test_before_the_deadline_it_still_waits(tmp_path):
+    """The deadline must not cut a wait short that has only just begun."""
     broker = FakeBroker()
     engine, ledger, trade_id, trade = _open_late_short(tmp_path, broker)
+    assert engine.stop_wait_s == pytest.approx(600.0), "the default changed"
 
     broker.bid, broker.ask = 3908.75, 3908.95
-    engine.manage_trade(ManagedTrade.from_row(ledger.get_trade(trade_id)))
-    assert broker.modify_calls == []
-
-    # The market moves half a point away from the fill: room is now 0.5.
-    broker.bid, broker.ask = 3908.30, 3908.50
-    engine.manage_trade(ManagedTrade.from_row(ledger.get_trade(trade_id)))
-
-    assert broker.modify_calls, "the stop was never armed once there was room"
-    assert broker.modify_calls[0]["stop_loss"] == pytest.approx(3909.0)
-
-
-def test_a_modification_that_reports_failure_but_applied_is_recorded(tmp_path):
-    """The broker's levels decide, not the call's boolean.
-
-    On 2026-12-03 09:31:55 the broker answered the modification with a
-    Cloudflare 1015 page. The SDK returned False, the engine logged "the broker
-    refused the breakeven stop", and the position was then closed on that very
-    stop. A refusal that is really an applied change leaves the manager blind
-    to the stop it is exposed to.
-    """
-    broker = FakeBroker()
-    engine, ledger, trade_id, trade = _open_late_short(tmp_path, broker)
-
-    broker.mislead_modify = True
-    broker.bid, broker.ask = 3908.30, 3908.50
     outcome = engine.manage_trade(ManagedTrade.from_row(ledger.get_trade(trade_id)))
 
-    assert broker.modify_calls, "the modification was attempted"
-    assert outcome.get("stop_moved") is True
+    assert broker.modify_calls == []
+    assert outcome.get("waiting") is True
     stages = [(t.get("stage"), t.get("status")) for t in ledger.transitions(trade_id)]
-    assert ("tp1", "stop_moved_to_breakeven") in stages
-    assert not any(status == "stop_deferred" for _, status in stages)
-    after = ManagedTrade.from_row(ledger.get_trade(trade_id))
-    assert after.current_stop == pytest.approx(3909.0)
+    assert ("tp1", "stop_armed_behind_fill") not in stages
 
-
-def test_waiting_is_not_reported_as_a_stop_that_moved(tmp_path):
-    """A leg that has not been applied must not advance the ladder.
-
-    The operator reads "[TP1 PASSED] the stop moved to X" as fact. Sending it
-    when the move is still waiting for room would describe a stop that does not
-    exist at the broker.
-    """
+def test_the_deadline_is_measured_from_the_first_wait(tmp_path):
+    """Not from the last pass: the clock starts when the move was first wanted."""
     broker = FakeBroker()
     engine, ledger, trade_id, trade = _open_late_short(tmp_path, broker)
-
     broker.bid, broker.ask = 3908.75, 3908.95
+
     engine.manage_trade(ManagedTrade.from_row(ledger.get_trade(trade_id)))
+    waited = engine._stop_wait_elapsed_s(trade, engine._next_leg(
+        ManagedTrade.from_row(ledger.get_trade(trade_id))))
 
-    after = ManagedTrade.from_row(ledger.get_trade(trade_id))
-    assert after.legs_done == 0, "the ladder advanced on a move that did not happen"
-    assert not any("TP1 PASSED" in text for text in engine.notifier.sent)
+    assert waited >= 0.0
+    assert waited < 5.0, f"the wait reported {waited}s on its first pass"
 
+# ---------------------------------------------------------------------------
+# B5 - the stop buffer must not collapse on one bad quote
+# ---------------------------------------------------------------------------
 
-def test_a_refused_stop_says_so_instead_of_claiming_a_move(tmp_path):
-    """The refusal has its own message, and it is sent once."""
-    broker = FakeBroker()
-    engine, ledger, trade_id, _ = _open_late_short(tmp_path, broker)
+def _quote(bid: float, ask: float) -> BrokerQuote:
+    return BrokerQuote(bid=bid, ask=ask, quoted_at=datetime.now(timezone.utc))
 
-    broker.bid, broker.ask = 3909.4, 3909.8
-    engine.manage_trade(ManagedTrade.from_row(ledger.get_trade(trade_id)))
-    engine.manage_trade(ManagedTrade.from_row(ledger.get_trade(trade_id)))
+def test_a_locked_quote_does_not_collapse_the_stop_buffer(tmp_path):
+    """A crossed or locked book reports a spread of zero.
 
-    assert not any("TP1 PASSED" in text for text in engine.notifier.sent)
-    refused = [text for text in engine.notifier.sent if "STOP NOT MOVED" in text]
-    assert len(refused) == 1, "the refusal was announced more than once"
-    assert "still OPEN" in refused[0]
-    after = ManagedTrade.from_row(ledger.get_trade(trade_id))
-    assert after.legs_done == 0
-    assert after.current_stop == pytest.approx(3925.0)
-
-
-def test_waiting_is_not_reported_as_a_stop_that_moved(tmp_path):
-    """A leg that has not been applied must not advance the ladder.
-
-    The operator reads "[TP1 PASSED] the stop moved to X" as fact. Sending it
-    when the move is still waiting for room would describe a stop that does not
-    exist at the broker.
+    A zero buffer would arm a stop at the fill - which is exactly the failure
+    that closed 19617 seventy seconds after it filled. The median of recent
+    readings is a floor under the current one, so one glitched quote cannot
+    shrink the buffer to a tick.
     """
-    broker = FakeBroker()
-    engine, ledger, trade_id, trade = _open_late_short(tmp_path, broker)
+    engine, _ledger, _broker = engine_for(tmp_path, FakeBroker())
+    for _ in range(10):
+        engine._stop_buffer(_quote(3908.75, 3908.95))     # a spread of 0.20
 
-    broker.bid, broker.ask = 3908.75, 3908.95
-    engine.manage_trade(ManagedTrade.from_row(ledger.get_trade(trade_id)))
+    buffer = engine._stop_buffer(_quote(3909.00, 3909.00))  # locked: spread 0
 
-    after = ManagedTrade.from_row(ledger.get_trade(trade_id))
-    assert after.legs_done == 0, "the ladder advanced on a move that did not happen"
-    assert not any("TP1 PASSED" in text for text in engine.notifier.sent)
+    assert buffer == pytest.approx(0.20), (
+        f"a locked quote shrank the buffer to {buffer}")
 
+def test_a_genuinely_wide_quote_still_raises_the_buffer(tmp_path):
+    """The median is a floor, not a ceiling: a real widening must be respected.
 
-def test_a_refused_stop_says_so_instead_of_claiming_a_move(tmp_path):
-    """The refusal has its own message, and it is sent once."""
-    broker = FakeBroker()
-    engine, ledger, trade_id, _ = _open_late_short(tmp_path, broker)
+    Understating the buffer arms a stop inside the spread, which is the
+    expensive mistake. Overstating it only delays the move, and the deadline
+    now bounds that delay.
+    """
+    engine, _ledger, _broker = engine_for(tmp_path, FakeBroker())
+    for _ in range(10):
+        engine._stop_buffer(_quote(3908.75, 3908.95))
 
-    broker.bid, broker.ask = 3909.4, 3909.8
-    engine.manage_trade(ManagedTrade.from_row(ledger.get_trade(trade_id)))
-    engine.manage_trade(ManagedTrade.from_row(ledger.get_trade(trade_id)))
+    buffer = engine._stop_buffer(_quote(3908.20, 3909.40))   # spread 1.20
 
-    assert not any("TP1 PASSED" in text for text in engine.notifier.sent)
-    refused = [text for text in engine.notifier.sent if "STOP NOT MOVED" in text]
-    assert len(refused) == 1, "the refusal was announced more than once"
-    assert "still OPEN" in refused[0]
-    after = ManagedTrade.from_row(ledger.get_trade(trade_id))
-    assert after.legs_done == 0
-    assert after.current_stop == pytest.approx(3925.0)
+    assert buffer == pytest.approx(1.20), (
+        f"a wide market was ignored: buffer {buffer}")
+
+def test_the_buffer_never_falls_below_one_tick(tmp_path):
+    engine, _ledger, _broker = engine_for(tmp_path, FakeBroker())
+
+    buffer = engine._stop_buffer(_quote(3908.75, 3908.75))
+
+    assert buffer > 0, "a zero buffer is a stop at the fill"

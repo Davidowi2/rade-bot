@@ -72,6 +72,7 @@ DESIRED: dict[str, str] = {
     # current value is reported at the top of the run and left untouched.
     "MIRROR_MANAGE_EVERY_S": "5",
     "MIRROR_FILL_TIMEOUT_S": "300",
+    "MIRROR_STOP_WAIT_S": "600",
     # pre-trade risk controls
     "MIRROR_MAX_OPEN_POSITIONS": "1",
     "MIRROR_DAILY_LOSS_FRACTION": "0.01",

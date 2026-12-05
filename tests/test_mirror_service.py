@@ -35,7 +35,6 @@ INSTRUMENT = InstrumentSpec("XAUUSD", 100, 0.01, 0.01, 50, units_confirmed=True)
 RISK = RiskConfig(10_000, 0.005, 2.0)
 VALID = "XAUUSD SELL NOW 3915\nSl : 3925\nTp : 3910\nTp : 3905\nTp : 3900"
 
-
 def seed(ledger):
     def env(mid, text, revision=0):
         # Both stamps must be the real clock: the quote is stamped when it is
@@ -52,7 +51,6 @@ def seed(ledger):
                  quote=MarketQuote(3915, 3915, datetime.now(timezone.utc)))
     process_once(env(3, "XAUUSD BUY closed at TP1, +80 pips"), ledger=ledger,
                  instrument=INSTRUMENT, risk=RISK)
-
 
 @pytest.fixture()
 def live(tmp_path):
@@ -75,7 +73,6 @@ def live(tmp_path):
     httpd.server_close()
     thread.join(timeout=5)
 
-
 def call(port, path, *, token=None, method="GET", body=None):
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
     headers = {"Authorization": f"Bearer {token}"} if token else {}
@@ -88,7 +85,6 @@ def call(port, path, *, token=None, method="GET", body=None):
     raw = resp.read()
     conn.close()
     return resp.status, (json.loads(raw) if raw else None)
-
 
 def test_healthz_is_public_and_reports_the_listener_state(live):
     status, body = call(live, "/healthz")
@@ -103,7 +99,6 @@ def test_healthz_is_public_and_reports_the_listener_state(live):
                                      "fetch_s"}
     assert "@source" not in json.dumps(body)
 
-
 def test_the_root_answers_a_monitor_without_a_token(live):
     """A monitor pointed at the domain, not the health path, must not read DOWN.
 
@@ -117,17 +112,14 @@ def test_the_root_answers_a_monitor_without_a_token(live):
     assert body == {"service": "rade-mirror", "status": "ok"}
     assert "@source" not in json.dumps(body)
 
-
 def test_the_root_answers_head_because_uptimerobot_sends_head(live):
     """The free tier sends HEAD only. A GET-only handler reads as down."""
     status, _ = call(live, "/", method="HEAD")
     assert status == 200
 
-
 def test_healthz_answers_head_too(live):
     status, _ = call(live, "/healthz", method="HEAD")
     assert status == 200
-
 
 def test_livez_is_public_and_says_only_that_the_process_is_up(live):
     status, body = call(live, "/livez")
@@ -135,7 +127,6 @@ def test_livez_is_public_and_says_only_that_the_process_is_up(live):
     assert body["status"] == "ok"
     assert set(body) == {"status", "uptime_s", "time"}
     assert "@source" not in json.dumps(body)
-
 
 def test_livez_stays_200_when_the_listener_is_dead(tmp_path):
     """Liveness must not depend on Telegram.
@@ -155,11 +146,9 @@ def test_livez_stays_200_when_the_listener_is_dead(tmp_path):
     assert service.route("/healthz", {})[0] == 503
     assert service.route("/livez", {})[0] == 200
 
-
 def test_livez_answers_head_because_render_probes_it(live):
     status, _ = call(live, "/livez", method="HEAD")
     assert status == 200
-
 
 def test_healthz_is_503_when_the_expected_listener_is_dead(tmp_path):
     """A dead intake must not look like a healthy service."""
@@ -173,7 +162,6 @@ def test_healthz_is_503_when_the_expected_listener_is_dead(tmp_path):
     assert body["status"] == "degraded"
     assert body["listener"]["healthy"] is False
     assert body["listener"]["reason"]
-
 
 def test_healthz_is_503_when_the_listener_thread_died(tmp_path):
     class DeadThread:
@@ -190,7 +178,6 @@ def test_healthz_is_503_when_the_listener_thread_died(tmp_path):
     assert body["listener"]["healthy"] is False
     assert "thread" in body["listener"]["reason"]
 
-
 def test_healthz_is_ok_when_the_listener_is_not_enabled(tmp_path):
     ledger = SQLiteIntentLedger(tmp_path / "l.sqlite")
     service = MirrorService(ledger, token=TOKEN,
@@ -199,7 +186,6 @@ def test_healthz_is_ok_when_the_listener_is_not_enabled(tmp_path):
     assert status == 200
     assert body["listener"]["expected"] is False
     assert body["listener"]["healthy"] is True
-
 
 def test_healthz_is_ok_during_the_startup_grace(tmp_path):
     ledger = SQLiteIntentLedger(tmp_path / "l.sqlite")
@@ -211,7 +197,6 @@ def test_healthz_is_ok_during_the_startup_grace(tmp_path):
     assert body["listener"]["healthy"] is True
     assert "starting" in body["listener"]["reason"]
 
-
 def test_healthz_reports_connecting_as_a_transient_state(tmp_path):
     ledger = SQLiteIntentLedger(tmp_path / "l.sqlite")
     beat = tmp_path / "hb.json"
@@ -222,7 +207,6 @@ def test_healthz_reports_connecting_as_a_transient_state(tmp_path):
     assert status == 200
     assert body["listener"]["reason"] == "listener is connecting"
 
-
 def test_healthz_is_503_when_the_listener_stopped(tmp_path):
     ledger = SQLiteIntentLedger(tmp_path / "l.sqlite")
     beat = tmp_path / "hb.json"
@@ -232,7 +216,6 @@ def test_healthz_is_503_when_the_listener_stopped(tmp_path):
     status, body = service.route("/healthz", {})
     assert status == 503
     assert body["listener"]["reason"] == "listener stopped"
-
 
 def test_healthz_is_503_when_the_reconnect_failed(tmp_path):
     """A disconnected intake must not keep the health check green."""
@@ -247,12 +230,10 @@ def test_healthz_is_503_when_the_reconnect_failed(tmp_path):
     assert body["listener"]["healthy"] is False
     assert body["listener"]["reason"] == "listener reconnect failed"
 
-
 def test_api_requires_a_token(live):
     assert call(live, "/api/status")[0] == 401
     assert call(live, "/api/events")[0] == 401
     assert call(live, "/api/status", token="wrong")[0] == 401
-
 
 def test_status_reports_paper_only_and_no_write_capability(live):
     status, body = call(live, "/api/status", token=TOKEN)
@@ -263,7 +244,6 @@ def test_status_reports_paper_only_and_no_write_capability(live):
     assert body["counts"]["paper_intent"] == 1
     assert body["listener"]["phase"] == "listening"
     assert body["listener"]["stale"] is False
-
 
 def test_status_never_contains_a_secret_value(live, monkeypatch):
     monkeypatch.setenv("SUPABASE_URL", "https://example.supabase.co")
@@ -276,7 +256,6 @@ def test_status_never_contains_a_secret_value(live, monkeypatch):
     assert "bot-secret-token" not in blob
     assert body["config"]["supabase"] is True
     assert body["config"]["notifier"] is True
-
 
 def test_status_reports_the_exit_switches_from_the_running_environment(live, monkeypatch):
     """The blueprint is not the process.
@@ -293,38 +272,31 @@ def test_status_reports_the_exit_switches_from_the_running_environment(live, mon
     assert body["config"]["copy_exits"] is False
     assert body["config"]["shadow_announcements"] is True
 
-
 def test_events_returns_newest_first(live):
     status, body = call(live, "/api/events?limit=10", token=TOKEN)
     assert status == 200
     assert len(body["events"]) == 3
-
 
 def test_review_queue_contains_only_review_dispositions(live):
     status, body = call(live, "/api/review", token=TOKEN)
     assert status == 200
     assert {e["status"] for e in body["events"]} == {"manual_review"}
 
-
 def test_intents_endpoint_contains_only_paper_intents(live):
     _, body = call(live, "/api/intents", token=TOKEN)
     assert {e["status"] for e in body["events"]} == {"paper_intent"}
     assert body["events"][0]["intent_json"]["filled"] is False
 
-
 def test_limit_is_capped(live):
     _, body = call(live, "/api/events?limit=100000", token=TOKEN)
     assert len(body["events"]) <= 200
-
 
 def test_writes_are_rejected(live):
     for method in ("POST", "PUT", "PATCH", "DELETE"):
         assert call(live, "/api/events", token=TOKEN, method=method)[0] == 405
 
-
 def test_unknown_path_is_404(live):
     assert call(live, "/api/nope", token=TOKEN)[0] == 404
-
 
 def test_robots_is_served_without_auth(live):
     conn = http.client.HTTPConnection("127.0.0.1", live, timeout=10)
@@ -333,7 +305,6 @@ def test_robots_is_served_without_auth(live):
     assert resp.status == 200
     assert b"Disallow" in resp.read()
     conn.close()
-
 
 def test_a_stale_heartbeat_is_reported_as_stale(tmp_path):
     import os
@@ -347,7 +318,6 @@ def test_a_stale_heartbeat_is_reported_as_stale(tmp_path):
     service = MirrorService(ledger, token=TOKEN, heartbeat_path=beat)
     assert service.listener_state()["stale"] is True
 
-
 def test_a_missing_heartbeat_is_not_reported_as_listening(tmp_path):
     ledger = SQLiteIntentLedger(tmp_path / "l.sqlite")
     service = MirrorService(ledger, token=TOKEN, heartbeat_path=tmp_path / "none.json")
@@ -355,7 +325,6 @@ def test_a_missing_heartbeat_is_not_reported_as_listening(tmp_path):
     assert state["known"] is False
     assert state["phase"] is None
     assert state["stale"] is True
-
 
 # --------------------------------------------------------------------------
 # the service must refuse to come up in a state it cannot vouch for
@@ -368,7 +337,6 @@ def test_the_service_refuses_to_start_without_a_durable_store(monkeypatch, tmp_p
     monkeypatch.setenv("MIRROR_API_TOKEN", "t")
     monkeypatch.setenv("MIRROR_SQLITE_PATH", str(tmp_path / "l.sqlite"))
     assert service_main([]) == 3
-
 
 def test_the_service_refuses_to_start_when_the_listener_cannot_start(monkeypatch,
                                                                      tmp_path):
@@ -383,7 +351,6 @@ def test_the_service_refuses_to_start_when_the_listener_cannot_start(monkeypatch
     monkeypatch.setenv("MIRROR_SQLITE_PATH", str(tmp_path / "l.sqlite"))
     assert service_main([]) == 3
 
-
 def test_the_listener_handle_reports_a_missing_equity(monkeypatch, tmp_path):
     monkeypatch.setenv("MIRROR_RUN_LISTENER", "1")
     monkeypatch.setenv("MIRROR_CONTRACT_UNITS_CONFIRMED", "1")
@@ -393,7 +360,6 @@ def test_the_listener_handle_reports_a_missing_equity(monkeypatch, tmp_path):
     assert handle.expected is True
     assert handle.error is not None
     assert "MIRROR_EQUITY" in handle.error
-
 
 def test_the_listener_starts_without_sizing_inputs_while_unconfirmed(monkeypatch,
                                                                     tmp_path):
@@ -415,7 +381,6 @@ def test_the_listener_starts_without_sizing_inputs_while_unconfirmed(monkeypatch
     assert handle.error is None
     assert handle.thread is not None
 
-
 def test_a_confirmed_contract_size_still_requires_the_value(monkeypatch, tmp_path):
     monkeypatch.setenv("MIRROR_RUN_LISTENER", "1")
     monkeypatch.setenv("MIRROR_CONTRACT_UNITS_CONFIRMED", "1")
@@ -424,7 +389,6 @@ def test_a_confirmed_contract_size_still_requires_the_value(monkeypatch, tmp_pat
     handle = start_listener_if_configured(SQLiteIntentLedger(tmp_path / "l.sqlite"))
     assert handle.error is not None
     assert "MIRROR_CONTRACT_UNITS_PER_LOT" in handle.error
-
 
 def test_an_unusable_start_point_is_refused_before_the_thread_starts(monkeypatch,
                                                                     tmp_path):
@@ -435,7 +399,6 @@ def test_an_unusable_start_point_is_refused_before_the_thread_starts(monkeypatch
     assert "MIRROR_START_AT" in handle.error
     assert handle.thread is None
 
-
 def test_a_negative_start_point_is_refused(monkeypatch, tmp_path):
     monkeypatch.setenv("MIRROR_RUN_LISTENER", "1")
     monkeypatch.setenv("MIRROR_START_AT", "-5")
@@ -443,18 +406,15 @@ def test_a_negative_start_point_is_refused(monkeypatch, tmp_path):
     assert handle.error is not None
     assert handle.thread is None
 
-
 def test_no_listener_is_expected_when_it_is_switched_off(monkeypatch, tmp_path):
     monkeypatch.delenv("MIRROR_RUN_LISTENER", raising=False)
     handle = start_listener_if_configured(SQLiteIntentLedger(tmp_path / "l.sqlite"))
     assert handle.expected is False
     assert handle.error is None
 
-
 # ---------------------------------------------------------------------------
 # the execution path's read surface
 # ---------------------------------------------------------------------------
-
 
 def seed_trade(ledger, trade_id="RADE-abc"):
     """Write one trade and two transitions, the way the engine would."""
@@ -493,7 +453,6 @@ def seed_trade(ledger, trade_id="RADE-abc"):
     })
     return trade_id
 
-
 class _Spec:
     environment = "demo"
     symbol = "XAUUSD"
@@ -508,13 +467,11 @@ class _Spec:
     verified = True
     unconfirmed_reason = None
 
-
 class _StatusExecutor:
     """Just enough executor for the status routes."""
 
     def __init__(self, exit_policy):
         self.exit_policy = exit_policy
-
 
 def _serve(tmp_path, *, executor, ledger=None):
     ledger = ledger if ledger is not None else SQLiteIntentLedger(tmp_path / "s.sqlite")
@@ -528,7 +485,6 @@ def _serve(tmp_path, *, executor, ledger=None):
     thread.start()
     return httpd, thread
 
-
 @pytest.fixture
 def live_exec(tmp_path):
     ledger = SQLiteIntentLedger(tmp_path / "l.sqlite")
@@ -540,7 +496,6 @@ def live_exec(tmp_path):
     httpd.shutdown()
     httpd.server_close()
     thread.join(timeout=5)
-
 
 def test_trades_are_served_with_the_broker_state(live_exec):
     status, body = call(live_exec, "/api/trades", token=TOKEN)
@@ -554,7 +509,6 @@ def test_trades_are_served_with_the_broker_state(live_exec):
     assert trade["state"] == "open"
     assert trade["legs_done"] == 1
 
-
 def test_one_trade_can_be_read_with_its_transitions(live_exec):
     status, body = call(live_exec, "/api/trades/RADE-abc", token=TOKEN)
     assert status == 200
@@ -562,21 +516,17 @@ def test_one_trade_can_be_read_with_its_transitions(live_exec):
     assert body["trade"]["plan"]["final_target"] == 3900.0
     assert [t["stage"] for t in body["transitions"]] == ["fill"]
 
-
 def test_an_unknown_trade_is_404(live_exec):
     status, body = call(live_exec, "/api/trades/RADE-nope", token=TOKEN)
     assert status == 404
-
 
 def test_the_trade_endpoints_require_a_token(live_exec):
     status, _ = call(live_exec, "/api/trades")
     assert status == 401
 
-
 def test_the_trade_endpoints_refuse_a_write(live_exec):
     status, body = call(live_exec, "/api/trades", token=TOKEN, method="POST")
     assert status == 405
-
 
 def test_status_reports_the_execution_path(live_exec):
     """Executing is not the same question as which host the account is on.
@@ -599,7 +549,6 @@ def test_status_reports_the_execution_path(live_exec):
     assert body["execution"]["broker"]["verified"] is True
     assert body["execution"]["broker"]["instrument_id"] == 1808
 
-
 def test_the_status_reports_the_policy_the_engine_is_running(tmp_path):
     """The status must name the policy on the engine, not a literal.
 
@@ -616,7 +565,6 @@ def test_the_status_reports_the_policy_the_engine_is_running(tmp_path):
         httpd.shutdown()
         httpd.server_close()
         thread.join(timeout=5)
-
 
 def test_the_status_reports_the_destination_environment_from_the_broker(tmp_path):
     """``account_scope`` is a host fact, so it must come from the broker.
@@ -646,7 +594,6 @@ def test_the_status_reports_the_destination_environment_from_the_broker(tmp_path
         httpd.server_close()
         thread.join(timeout=5)
 
-
 def test_no_executor_is_configured_by_default(monkeypatch, tmp_path):
     monkeypatch.delenv("MIRROR_EXECUTE", raising=False)
     from rade.observer.service import start_executor_if_configured
@@ -655,11 +602,9 @@ def test_no_executor_is_configured_by_default(monkeypatch, tmp_path):
     assert handle.executor is None
     assert handle.error is None
 
-
 # ---------------------------------------------------------------------------
 # the pause switch
 # ---------------------------------------------------------------------------
-
 
 class _PauseableExecutor:
     """Just enough executor for the pause routes: the switch is the ledger row."""
@@ -686,7 +631,6 @@ class _PauseableExecutor:
         from rade.execution.guards import RiskLimits
         return {"limits": RiskLimits().describe(), "last_verdict": None}
 
-
 @pytest.fixture()
 def live_pause(tmp_path):
     ledger = SQLiteIntentLedger(tmp_path / "p.sqlite")
@@ -708,13 +652,11 @@ def live_pause(tmp_path):
     httpd.server_close()
     thread.join(timeout=5)
 
-
 def test_pausing_requires_a_reason(live_pause):
     status, body = call(live_pause, "/api/pause", token=TOKEN, method="POST",
                         body={"by": "operator"})
     assert status == 400
     assert "reason is required" in body["error"]
-
 
 def test_pause_and_resume_are_recorded_and_reported(live_pause):
     status, body = call(live_pause, "/api/pause", token=TOKEN, method="POST",
@@ -732,12 +674,10 @@ def test_pause_and_resume_are_recorded_and_reported(live_pause):
     assert status == 200
     assert body["paused"]["paused"] is False
 
-
 def test_the_pause_routes_need_the_token(live_pause):
     status, _ = call(live_pause, "/api/pause", method="POST",
                      body={"reason": "no token"})
     assert status == 401
-
 
 def test_a_malformed_body_is_a_400_not_a_crash(live_pause):
     conn = http.client.HTTPConnection("127.0.0.1", live_pause, timeout=10)
@@ -751,12 +691,10 @@ def test_a_malformed_body_is_a_400_not_a_crash(live_pause):
     assert resp.status == 400
     assert "JSON object" in payload["error"]
 
-
 def test_other_writes_are_still_rejected(live_pause):
     for path in ("/api/events", "/api/trades", "/api/status"):
         status, _ = call(live_pause, path, token=TOKEN, method="POST", body={})
         assert status == 405, path
-
 
 def test_pausing_without_an_executor_is_a_conflict(monkeypatch, tmp_path):
     ledger = SQLiteIntentLedger(tmp_path / "n.sqlite")
@@ -782,7 +720,6 @@ def test_pausing_without_an_executor_is_a_conflict(monkeypatch, tmp_path):
         httpd.server_close()
         thread.join(timeout=5)
 
-
 # --------------------------------------------------------------------------
 # the delivery interval must fit inside the signal-age limit
 # --------------------------------------------------------------------------
@@ -791,7 +728,6 @@ def test_pausing_without_an_executor_is_a_conflict(monkeypatch, tmp_path):
 # delivery path slower than the limit copies nothing at all. Live push has not
 # been observed to arrive in this deployment, so the poll interval is the number
 # that decides whether a signal can be copied.
-
 
 def test_the_poll_interval_is_reported_and_fits_inside_the_age_limit(tmp_path, monkeypatch):
     monkeypatch.setenv("MIRROR_MAX_SIGNAL_AGE_S", "120")
@@ -808,7 +744,6 @@ def test_the_poll_interval_is_reported_and_fits_inside_the_age_limit(tmp_path, m
     # and the status says so rather than hiding it.
     assert intake["catchup_can_exceed_age_limit"] is True
 
-
 def test_a_delivery_interval_longer_than_the_limit_is_reported_as_such(tmp_path, monkeypatch):
     monkeypatch.setenv("MIRROR_MAX_SIGNAL_AGE_S", "10")
     monkeypatch.setenv("MIRROR_CATCHUP_EVERY_S", "30")
@@ -819,7 +754,6 @@ def test_a_delivery_interval_longer_than_the_limit_is_reported_as_such(tmp_path,
     intake = service.intake_limits()
     assert intake["delivery_interval_seconds"] == 30
     assert intake["delivery_within_age_limit"] is False
-
 
 def test_a_disabled_poll_falls_back_to_the_reconnect_interval(tmp_path, monkeypatch):
     monkeypatch.setenv("MIRROR_MAX_SIGNAL_AGE_S", "120")
@@ -833,11 +767,9 @@ def test_a_disabled_poll_falls_back_to_the_reconnect_interval(tmp_path, monkeypa
     assert intake["delivery_interval_seconds"] == 900
     assert intake["delivery_within_age_limit"] is False
 
-
 # ---------------------------------------------------------------------------
 # the sizing rule, as reported
 # ---------------------------------------------------------------------------
-
 
 def test_the_sizing_rule_defaults_to_risk_fraction_when_no_lot_is_set(tmp_path, monkeypatch):
     monkeypatch.delenv("MIRROR_FIXED_LOTS", raising=False)
@@ -848,7 +780,6 @@ def test_the_sizing_rule_defaults_to_risk_fraction_when_no_lot_is_set(tmp_path, 
     intake = service.intake_limits()
     assert intake["sizing_mode"] == "risk_fraction"
     assert intake["fixed_lot_ready"] is True
-
 
 def test_a_fixed_lot_without_a_ceiling_is_reported_as_not_ready(tmp_path, monkeypatch):
     """A rule that can accept no signal must not read as a rule that passes."""
@@ -862,7 +793,6 @@ def test_a_fixed_lot_without_a_ceiling_is_reported_as_not_ready(tmp_path, monkey
     assert intake["fixed_lot_ready"] is False
     assert "ceiling" in intake["fixed_lot_problem"]
 
-
 def test_a_complete_sizing_rule_is_reported_as_ready(tmp_path, monkeypatch):
     monkeypatch.setenv("MIRROR_FIXED_LOTS", "0.03")
     monkeypatch.setenv("MIRROR_MAX_TRADE_RISK_USD", "25")
@@ -874,18 +804,15 @@ def test_a_complete_sizing_rule_is_reported_as_ready(tmp_path, monkeypatch):
     assert intake["sizing"]["fixed_lots"] == 0.03
     assert intake["sizing"]["max_trade_risk_usd"] == 25.0
 
-
 def test_a_nonsense_fixed_lot_stops_the_service_rather_than_being_ignored(monkeypatch):
     monkeypatch.setenv("MIRROR_FIXED_LOTS", "three")
     with pytest.raises(SystemExit, match="not a number"):
         _fixed_lots()
 
-
 def test_a_negative_fixed_lot_stops_the_service(monkeypatch):
     monkeypatch.setenv("MIRROR_FIXED_LOTS", "-0.03")
     with pytest.raises(SystemExit, match="must be a finite positive"):
         _fixed_lots()
-
 
 def test_an_infinite_fixed_lot_stops_the_service(monkeypatch):
     """``inf > 0`` is true, so positivity alone let infinity through."""
@@ -893,23 +820,19 @@ def test_an_infinite_fixed_lot_stops_the_service(monkeypatch):
     with pytest.raises(SystemExit, match="must be a finite positive"):
         _fixed_lots()
 
-
 def test_a_nan_ceiling_stops_the_service(monkeypatch):
     monkeypatch.setenv("MIRROR_MAX_TRADE_RISK_USD", "nan")
     with pytest.raises(SystemExit, match="must be a finite positive"):
         _max_trade_risk_usd()
-
 
 def test_an_infinite_ceiling_stops_the_service(monkeypatch):
     monkeypatch.setenv("MIRROR_MAX_TRADE_RISK_USD", "inf")
     with pytest.raises(SystemExit, match="must be a finite positive"):
         _max_trade_risk_usd()
 
-
 # ---------------------------------------------------------------------------
 # the executor refuses to start without a size rule
 # ---------------------------------------------------------------------------
-
 
 class _VerifiedGateway:
     """Enough of the gateway for the startup checks to reach the size rule."""
@@ -937,7 +860,6 @@ class _VerifiedGateway:
     def equity(self):
         return 10_000.0
 
-
 def _start_with(monkeypatch, tmp_path, **env):
     monkeypatch.setenv("MIRROR_EXECUTE", "1")
     for key in ("MIRROR_FIXED_LOTS", "MIRROR_MAX_TRADE_RISK_USD"):
@@ -956,7 +878,6 @@ def _start_with(monkeypatch, tmp_path, **env):
     from rade.observer.service import start_executor_if_configured
     return start_executor_if_configured(SQLiteIntentLedger(tmp_path / "l.sqlite"))
 
-
 def test_the_executor_does_not_start_without_a_fixed_lot(monkeypatch, tmp_path):
     """Unset used to mean "size from equity", which is the opposite of the rule."""
     handle = _start_with(monkeypatch, tmp_path,
@@ -966,14 +887,12 @@ def test_the_executor_does_not_start_without_a_fixed_lot(monkeypatch, tmp_path):
     assert "MIRROR_FIXED_LOTS is not set" in handle.error
     assert "risk-fraction" in handle.error
 
-
 def test_the_executor_does_not_start_without_a_ceiling(monkeypatch, tmp_path):
     """A fixed lot with no ceiling cannot accept any signal; say so at boot."""
     handle = _start_with(monkeypatch, tmp_path, MIRROR_FIXED_LOTS="0.03")
 
     assert handle.executor is None
     assert "MIRROR_MAX_TRADE_RISK_USD is not set" in handle.error
-
 
 def test_the_executor_does_not_start_without_a_pinned_destination(monkeypatch, tmp_path):
     """An unset pin is fail-open: the copier would run against whatever
@@ -995,7 +914,6 @@ def test_the_executor_does_not_start_without_a_pinned_destination(monkeypatch, t
     assert handle.executor is None
     assert "destination is not pinned" in handle.error
 
-
 def test_the_executor_starts_when_both_numbers_are_configured(monkeypatch, tmp_path):
     """The happy path, so the two refusals above mean something."""
     handle = _start_with(monkeypatch, tmp_path, MIRROR_FIXED_LOTS="0.03",
@@ -1011,7 +929,6 @@ def test_the_executor_starts_when_both_numbers_are_configured(monkeypatch, tmp_p
         if handle.thread is not None:
             handle.thread.join(timeout=5)
 
-
 def test_execution_mode_reports_a_missing_lot_as_blocking(tmp_path, monkeypatch):
     """The status must not describe a mode the executor refuses to run in."""
     monkeypatch.setenv("MIRROR_EXECUTE", "1")
@@ -1026,7 +943,6 @@ def test_execution_mode_reports_a_missing_lot_as_blocking(tmp_path, monkeypatch)
     assert intake["sizing"]["ready"] is False
     assert intake["sizing"]["blocks_execution"] is True
 
-
 def test_paper_mode_is_not_reported_as_blocked_by_a_missing_lot(tmp_path, monkeypatch):
     """The paper mirror may size from equity; only execution may not."""
     monkeypatch.delenv("MIRROR_EXECUTE", raising=False)
@@ -1039,7 +955,6 @@ def test_paper_mode_is_not_reported_as_blocked_by_a_missing_lot(tmp_path, monkey
     assert intake["sizing"].get("blocks_execution") is None
     assert intake["execution_sizing_ready"] is False
 
-
 def test_execution_mode_with_a_complete_rule_is_ready(tmp_path, monkeypatch):
     monkeypatch.setenv("MIRROR_EXECUTE", "1")
     monkeypatch.setenv("MIRROR_FIXED_LOTS", "0.03")
@@ -1051,7 +966,6 @@ def test_execution_mode_with_a_complete_rule_is_ready(tmp_path, monkeypatch):
     assert intake["execution_sizing_ready"] is True
     assert intake["execution_sizing_problem"] == ""
     assert intake["sizing"]["ready"] is True
-
 
 def test_the_startup_report_says_what_is_switched_off(tmp_path, monkeypatch):
     """A silent boot and a broken boot look the same; the report must name
@@ -1091,7 +1005,6 @@ def test_the_startup_report_says_what_is_switched_off(tmp_path, monkeypatch):
     assert "max drawdown 0.0335" in report
     assert any("startup report sent: True" in line for line in logs)
 
-
 def test_the_startup_report_names_the_executing_mode(tmp_path, monkeypatch):
     """The single most important line: is this process allowed to spend money."""
     monkeypatch.setenv("MIRROR_EXECUTE", "1")
@@ -1108,7 +1021,6 @@ def test_the_startup_report_names_the_executing_mode(tmp_path, monkeypatch):
     send_startup_report(service, Recorder(), lambda _line: None)
     assert "mode: EXECUTING ORDERS" in sent[0]
 
-
 def demo_spec(**overrides) -> BrokerSpec:
     fields = dict(
         environment="demo", base_url="https://demo.tradelocker.test",
@@ -1119,7 +1031,6 @@ def demo_spec(**overrides) -> BrokerSpec:
     )
     fields.update(overrides)
     return BrokerSpec(**fields)
-
 
 def test_the_startup_report_does_not_present_an_unresolved_account_as_fact(
         tmp_path, monkeypatch):
@@ -1147,7 +1058,6 @@ def test_the_startup_report_does_not_present_an_unresolved_account_as_fact(
     assert "account id 2346225 (number not resolved)" in report
     assert "account 0" not in report
 
-
 def test_the_startup_report_names_a_resolved_account_by_its_number(
         tmp_path, monkeypatch):
     monkeypatch.setenv("MIRROR_EXECUTE", "1")
@@ -1165,7 +1075,6 @@ def test_the_startup_report_names_a_resolved_account_by_its_number(
     send_startup_report(service, Recorder(), lambda _line: None)
     assert "account 2346225" in sent[0]
 
-
 # --------------------------------------------------------------------------
 # batch 1: health has to mean "receiving", not "ticking"
 # --------------------------------------------------------------------------
@@ -1176,7 +1085,6 @@ def _beat_with(tmp_path, **fields):
     payload.update(fields)
     beat.write_text(json.dumps(payload), encoding="utf-8")
     return beat
-
 
 def test_healthz_is_503_when_nothing_has_been_fetched(tmp_path):
     """A ticking loop that never receives is the outage, not the fix.
@@ -1197,7 +1105,6 @@ def test_healthz_is_503_when_nothing_has_been_fetched(tmp_path):
     assert body["listener"]["healthy"] is False
     assert "no successful fetch" in body["listener"]["reason"]
 
-
 def test_healthz_is_ok_when_a_fetch_completed_recently(tmp_path):
     ledger = SQLiteIntentLedger(tmp_path / "l.sqlite")
     beat = _beat_with(
@@ -1211,7 +1118,6 @@ def test_healthz_is_ok_when_a_fetch_completed_recently(tmp_path):
 
     assert status == 200
     assert body["listener"]["reason"] == "listener is listening"
-
 
 def test_a_quiet_channel_is_not_an_outage(tmp_path):
     """No messages is not the same as no connection.
@@ -1232,89 +1138,6 @@ def test_a_quiet_channel_is_not_an_outage(tmp_path):
 
     assert status == 200, "a quiet channel was reported as an outage"
     assert body["listener"]["delivered_poll"] == 12
-
-
-def test_healthz_is_503_when_no_fetch_ever_succeeded(tmp_path):
-    """Past the startup grace, "no stamp at all" is a failure, not a start."""
-    ledger = SQLiteIntentLedger(tmp_path / "l.sqlite")
-    beat = _beat_with(tmp_path)          # listening, but no last_success_at
-    service = MirrorService(ledger, token=TOKEN, heartbeat_path=beat,
-                             listener_expected=True)
-    service.started_at = time.time() - 1000
-
-    status, body = service.route("/healthz", {})
-
-    assert status == 503
-    assert "no fetch has succeeded" in body["listener"]["reason"]
-
-
-# --------------------------------------------------------------------------
-# batch 1: health has to mean "receiving", not "ticking"
-# --------------------------------------------------------------------------
-
-def _beat_with(tmp_path, **fields):
-    beat = tmp_path / "hb.json"
-    payload = {"phase": "listening", "beat_at": datetime.now(timezone.utc).isoformat()}
-    payload.update(fields)
-    beat.write_text(json.dumps(payload), encoding="utf-8")
-    return beat
-
-
-def test_healthz_is_503_when_nothing_has_been_fetched(tmp_path):
-    """A ticking loop that never receives is the outage, not the fix.
-
-    Measured on a client that connected and then failed every poll: the old
-    rule answered healthy=True with zero messages received.
-    """
-    ledger = SQLiteIntentLedger(tmp_path / "l.sqlite")
-    stale = (datetime.now(timezone.utc) - __import__("datetime").timedelta(minutes=30))
-    beat = _beat_with(tmp_path, last_success_at=stale.isoformat())
-    service = MirrorService(ledger, token=TOKEN, heartbeat_path=beat,
-                             listener_expected=True)
-    service.started_at = time.time() - 1000
-
-    status, body = service.route("/healthz", {})
-
-    assert status == 503
-    assert body["listener"]["healthy"] is False
-    assert "no successful fetch" in body["listener"]["reason"]
-
-
-def test_healthz_is_ok_when_a_fetch_completed_recently(tmp_path):
-    ledger = SQLiteIntentLedger(tmp_path / "l.sqlite")
-    beat = _beat_with(
-        tmp_path, last_success_at=datetime.now(timezone.utc).isoformat(),
-        delivered_push=0, delivered_poll=3)
-    service = MirrorService(ledger, token=TOKEN, heartbeat_path=beat,
-                             listener_expected=True)
-    service.started_at = time.time() - 1000
-
-    status, body = service.route("/healthz", {})
-
-    assert status == 200
-    assert body["listener"]["reason"] == "listener is listening"
-
-
-def test_a_quiet_channel_is_not_an_outage(tmp_path):
-    """No messages is not the same as no connection.
-
-    A weekend with no calls still completes fetches, and the intake has to stay
-    green through it - an alarm that fires every quiet night is an alarm that
-    gets ignored.
-    """
-    ledger = SQLiteIntentLedger(tmp_path / "l.sqlite")
-    beat = _beat_with(
-        tmp_path, last_success_at=datetime.now(timezone.utc).isoformat(),
-        delivered_push=0, delivered_poll=12, events=0)
-    service = MirrorService(ledger, token=TOKEN, heartbeat_path=beat,
-                             listener_expected=True)
-    service.started_at = time.time() - 1000
-
-    status, body = service.route("/healthz", {})
-
-    assert status == 200, "a quiet channel was reported as an outage"
-    assert body["listener"]["delivered_poll"] == 12
-
 
 def test_healthz_is_503_when_no_fetch_ever_succeeded(tmp_path):
     """Past the startup grace, "no stamp at all" is a failure, not a start."""

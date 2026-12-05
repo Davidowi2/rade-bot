@@ -561,6 +561,55 @@ Evidence: 4 new gateway tests and 4 new engine tests, and all four engine tests
 were confirmed to fail with the two `except BrokerRateLimited: raise` clauses
 removed. 766 tests in total.
 
+#### D2, B5, B8 — shipped together
+
+**D2 — the stop wait has a deadline.** `_wait_for_breakeven_room` had none. With
+a wide spread the stop never armed and the trade rode to the final target on its
+original stop, a full 1R away — safe from the spread, but unprotected as planned.
+
+After `MIRROR_STOP_WAIT_S` (600) the stop is armed one spread **behind** the
+fill: outside the spread, so the next tick cannot take it, at a fraction of a
+point rather than a whole R. It is recorded as `stop_armed_behind_fill`, and the
+message says "one spread behind breakeven 3909" rather than claiming breakeven.
+The deadline runs from the **first** `stop_waiting` transition, not from the last
+pass, and the wait message now says how much of the budget is gone.
+
+**B5 — the stop buffer has a floor.** It used the instantaneous spread, which is
+my bug: one quote reporting a locked or crossed book collapses the buffer to a
+tick, and a buffer of one tick arms a stop at the fill — precisely the failure
+that closed 19617. The buffer is now `max(median of the last 20 readings,
+current, tick)`.
+
+The median is a **floor, not a replacement**, which is a deviation from the plan
+as written ("a single spiked quote does not inflate the buffer"). The two errors
+are not symmetric: understating arms a stop inside the spread and loses money,
+overstating only delays the move — and D2 now bounds that delay. So a genuinely
+wide market still raises the buffer, and the median only covers the case where
+the current reading is spuriously narrow.
+
+**B8 — the pin is honest.** `tradelocker 0.56.2` pins `python-dotenv==1.0.0`
+while `pydantic-settings 2.16` needs `>=1.2.2`. Left open, pip backtracked to
+`pydantic-settings 2.15.0` on every build — working, but with a warning on each
+deploy and nothing saying why. Both are now pinned to the pair that resolves,
+with the reason in the file, and `pydantic-settings` cannot simply be dropped:
+`rade.config.settings.BaseSettings` is imported by the gateway, the quote
+provider, the service and the store. Verified with a clean
+`pip install --dry-run --ignore-installed`: no backtracking, and it lands on
+exactly the pinned versions.
+
+Evidence: 6 new tests, and both directions were checked — disabling the deadline
+fails the deadline test, and removing the median floor fails the locked-quote
+test with a buffer of 0.01 instead of 0.20.
+
+#### A note on the test suite
+
+Deduplicating the test files removed **26 shadowed copies** of tests across
+`test_execution`, `test_mirror_listener`, `test_mirror_service`,
+`test_mirror_pipeline` and `test_sizing`. They came from the same append
+mistake, and a duplicate function name in Python silently replaces the earlier
+one, so those copies had never run. The suite count is unchanged by removing
+them, which is the proof they were dead rather than passing.
+
 #### D6 — built differently, and why
 
 The plan above was written before B6 landed, and B6 changed the premise. A

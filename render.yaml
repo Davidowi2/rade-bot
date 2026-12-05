@@ -221,6 +221,16 @@ services:
         value: "5"
       - key: MIRROR_FILL_TIMEOUT_S
         value: "300"
+      # How long the stop may wait for room before it is armed one spread
+      # BEHIND the fill instead of at breakeven. A breakeven stop sitting inside
+      # the spread is not a stop, it is a market exit - that is what closed
+      # 19617 seventy seconds after it filled. But waiting for ever is not
+      # protection either: the trade would ride to the final target on its
+      # original stop, a full 1R away. After this deadline the stop is armed
+      # outside the spread, at a fraction of a point rather than a whole R, and
+      # the next pass tightens it to breakeven if the market makes room.
+      - key: MIRROR_STOP_WAIT_S
+        value: "600"
 
       # The trader's target-hit messages are management events. OFF for now:
       # the archive shows recaps posted at the same second as new signals, so
