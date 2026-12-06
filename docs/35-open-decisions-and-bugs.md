@@ -673,6 +673,34 @@ four behavioural tests fail (`executed is True`, note empty) and the seven
 structural ones still pass, which is the check that they are testing the gate
 rather than the setup. 783 tests in total.
 
+#### D7 — resumed, on the two things it was waiting for
+
+The switch was thrown on 2026-12-03 at 09:53 with the reason "Soo we can tune
+some". It was cleared on 2026-12-06 at 01:54, after D3 (a 3 s poll) and D1 (the
+0.90 entry floor) were both deployed and **verified from the running process**:
+
+```
+entry floor: r >= 0.90 from the price we pay to the final target, or the entry is refused
+listening; poll every 3s, reconnect every 900s; execution path active
+```
+
+`/api/status` reports `execution.paused: false` and `guards.entry_floor_r: 0.9`
+read from the live service, and `/healthz` shows `poll_interval_s: 3.0`,
+`fetch_s: 0.12`, `last_success_at` advancing every few seconds.
+
+The switch is one row in `mirror_control` and the engine reads it before every
+order, so no restart was needed. `scripts/set_pause.py` now does it through
+`SupabaseLedger.set_paused` — the same code the dashboard path uses — and reads
+the credentials from the deployed service rather than `.env`, because the local
+file points at a different broker account (D8). It prints the row before and
+after, so "I resumed it" is a claim with two readings behind it.
+
+**What is now unproven rather than decided:** whether 0.9 is a seatbelt or a
+tourniquet. At a perfect fill it refuses 0 % of calls and at 15 s of latency it
+would refuse 71 %; at 3 s nobody knows yet. The first few real signals answer it
+in the log — `[BLOCKED]` lines carry the r they refused on, and the fill
+re-check records `below_min_r` when the quote passed and the fill did not.
+
 #### A note on the test suite
 
 Deduplicating the test files removed **26 shadowed copies** of tests across
