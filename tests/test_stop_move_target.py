@@ -193,7 +193,10 @@ def test_a_stop_move_that_cannot_be_read_back_is_still_deferred(tmp_path):
 def test_the_breakeven_repair_also_carries_the_target(tmp_path):
     """The other stop-moving call site had the same shape of defect."""
     broker = PairReplacingBroker(bid=3915.0, ask=3915.2)
-    engine, ledger, _ = engine_for(tmp_path, broker)
+    # The fill is deliberately past TP1, which the entry floor now refuses
+    # outright. This test is about the repair call carrying the target with it,
+    # so the floor is switched off rather than the scenario changed.
+    engine, ledger, _ = engine_for(tmp_path, broker, min_entry_r=0.0)
     # The fill moves several price units; this test is about the stop move, not
     # about slippage, so it sets its own limit.
     engine.limits = RiskLimits(max_slippage=10.0)

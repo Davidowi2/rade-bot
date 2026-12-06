@@ -40,7 +40,11 @@ def _open_late_short(tmp_path, broker):
     level: it is a level that would close the trade at a loss.
     """
     broker.bid, broker.ask = 3909.0, 3909.2
-    engine, ledger, _ = engine_for(tmp_path, broker)
+    # Every test in this file is about what happens *after* a late fill. The
+    # entry floor refuses this particular entry outright now (r = 0.56), which
+    # is the point of the floor - but a late fill still happens whenever the
+    # quote passes and the fill slips, and that is what these tests cover.
+    engine, ledger, _ = engine_for(tmp_path, broker, min_entry_r=0.0)
     result = evaluated()
     engine.execute(result, envelope())
     trade_id = trade_id_for(result.event_key)

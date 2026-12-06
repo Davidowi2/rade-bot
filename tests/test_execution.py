@@ -1340,7 +1340,10 @@ def test_a_trade_in_review_with_a_live_position_still_occupies_the_allowance(tmp
     human: two live positions at the broker, two orders placed.
     """
     broker = FakeBroker()
-    engine, ledger, _ = engine_for(tmp_path, broker)
+    # The second signal is a buy with 5.00 of reward against a 10-point stop,
+    # which the entry floor refuses before the position count is ever asked.
+    # This test is about the count, so the floor is switched off for it.
+    engine, ledger, _ = engine_for(tmp_path, broker, min_entry_r=0.0)
     first = evaluated(mid=100)
     engine.execute(first, envelope(mid=100))
     first_id = trade_id_for(first.event_key)
@@ -1778,7 +1781,11 @@ def test_a_fill_beyond_tp1_never_arms_a_losing_stop(tmp_path):
     immediately; the published stop stays and the trade is still managed.
     """
     broker = FakeBroker(bid=3915.0, ask=3915.2)
-    engine, ledger, _ = engine_for(tmp_path, broker)
+    # The fill is deliberately past TP1, which means the entry floor would
+    # refuse the order before it was ever placed. This test is about what the
+    # manager does with such a fill - which still happens when the quote passed
+    # the floor and the fill slipped - so the floor is switched off here.
+    engine, ledger, _ = engine_for(tmp_path, broker, min_entry_r=0.0)
     # The fill moves 3.6 price units. The production slippage limit is 2.0, so
     # this test — which is about the stop move, not slippage — sets its own.
     engine.limits = RiskLimits(max_slippage=10.0)
@@ -2123,8 +2130,11 @@ def test_the_engine_refuses_when_the_market_moved_after_the_size_was_fitted(tmp_
     assert result.order_intent["size_lots"] == 0.02
 
     broker = FakeBroker(bid=3866.0, ask=3866.2)
+    # At 3866 this short also has r = 0.69, so the entry floor would refuse it
+    # for a reason that has nothing to do with the size. The floor is off here
+    # so the refusal below is the one being tested.
     engine, _ledger, _ = engine_for(tmp_path, broker, fixed_lots=0.02,
-                                    max_trade_risk_usd=30.0)
+                                    max_trade_risk_usd=30.0, min_entry_r=0.0)
     outcome = engine.execute(result, envelope(text))
 
     assert outcome["executed"] is False

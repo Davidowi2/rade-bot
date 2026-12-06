@@ -231,6 +231,17 @@ services:
       # the next pass tightens it to breakeven if the market makes room.
       - key: MIRROR_STOP_WAIT_S
         value: "600"
+      # The smallest reward:risk a new entry may have, measured from the price
+      # we would actually pay to the FINAL target, against the distance from
+      # that price to the stop. 0.9 is not a preference: under hold_to_final a
+      # call that reaches the first target but not the last ends at breakeven,
+      # so with 32.2 % stopping before TP1 and 36.3 % reaching TP3 the
+      # break-even ratio is 0.322 / 0.363 = 0.89. Below it the trade is priced
+      # to lose however good the call looked at its published entry. 0 disables
+      # the gate. The first target is never the reward side - it is not an exit
+      # under this policy.
+      - key: MIRROR_MIN_ENTRY_R
+        value: "0.9"
 
       # The trader's target-hit messages are management events. OFF for now:
       # the archive shows recaps posted at the same second as new signals, so

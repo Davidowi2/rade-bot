@@ -1248,6 +1248,12 @@ def start_executor_if_configured(ledger: Any, log: Any = print) -> "ExecutorHand
             # trade would ride to the final target on its original stop, a full
             # 1R away, for as long as the spread stayed wide.
             stop_wait_s=float(os.getenv("MIRROR_STOP_WAIT_S", "600")),
+            # The smallest reward:risk a new entry may have, measured from the
+            # price we would pay to the FINAL target. 0.9 is the break-even
+            # point of the measured outcome distribution under hold_to_final
+            # (32.2 % stop before TP1 / 36.3 % reach TP3 = 0.89). Set it to 0 to
+            # switch the gate off, which is a decision rather than a default.
+            min_entry_r=float(os.getenv("MIRROR_MIN_ENTRY_R", "0.9")),
             limits=RiskLimits.from_env(),
             duplicate_window_s=float(os.getenv("MIRROR_DUPLICATE_WINDOW_S", "900")),
             # The engine applies the same size rule to the order it is about to

@@ -372,6 +372,7 @@ class ExecutionEngine:
                  fill_timeout_s: float = 300.0,
                  max_stop_attempts: int = 10,
                  stop_wait_s: float = 600.0,
+                 min_entry_r: float = 0.9,
                  limits: RiskLimits | None = None,
                  duplicate_window_s: float = 900.0,
                  exit_policy: str = POLICY_HOLD_TO_FINAL,
@@ -397,6 +398,24 @@ class ExecutionEngine:
         #: protection: with no deadline a wide spread leaves the trade riding
         #: to the final target on its original stop, which is a full 1R.
         self.stop_wait_s = float(stop_wait_s)
+        #: The smallest reward:risk an entry may have, measured from the price
+        #: we would actually pay to the final target, against the distance from
+        #: that price to the stop. Below this the trade is priced to lose.
+        #:
+        #: 0.9 is not a preference, it is arithmetic. Under ``hold_to_final`` a
+        #: call that reaches the first target but not the last ends at
+        #: breakeven, so the outcomes are +r (36.3 %), -1R (32.2 %) and 0R
+        #: (31.5 %). Break-even is therefore 0.322 / 0.363 = 0.89. Anything at
+        #: or above it is positive expectancy; anything below it is not, however
+        #: good the call looked at its published entry.
+        #:
+        #: It is deliberately measured to the FINAL target. The first target is
+        #: not an exit under this policy, so measuring to it would refuse trades
+        #: that still have two targets ahead of them.
+        #:
+        #: 0 disables the gate, and that is a decision someone has to make on
+        #: purpose rather than a default.
+        self.min_entry_r = max(0.0, float(min_entry_r))
         #: The pre-trade limits. They gate new orders only; an open trade is
         #: always still managed, because abandoning open risk is worse than
         #: the loss the breaker is trying to cap.
@@ -944,6 +963,29 @@ class ExecutionEngine:
                 f"stop at {trade.stop:g} is not {side_word} the current "
                 f"reference price {reference:g}")
 
+        # D1: what is left to earn, from the price we would actually pay.
+        #
+        # The pipeline checks the *published* plan. The published plan is not
+        # what we buy. Two of the nine fills in the ledger were priced at 0.56R
+        # and 0.40R after the fill while their published entries were 1.80R and
+        # 1.50R - the call was fine and our entry is what destroyed it. So this
+        # measures the trade we are about to open, not the one the channel
+        # described, and it needs no assumption about latency: the quote, the
+        # stop and the final target are enough.
+        #
+        # A market already at or past the final target is left alone here. That
+        # case is decided by the fill, not by the quote, and
+        # ``_fill_beyond_final_target`` already has a story for it; two rules
+        # firing on one trade would produce two stories.
+        measured = self._entry_reward_risk(trade, reference)
+        if measured is not None:
+            r_at_entry, remaining, risk_from_entry = measured
+            if (remaining > 0 and self.min_entry_r > 0
+                    and r_at_entry < self.min_entry_r):
+                return self._entry_r_blocked(
+                    trade, reference=reference, remaining=remaining,
+                    risk_from_entry=risk_from_entry, r_at_entry=r_at_entry)
+
         # The size is verified here, against this quote and this broker spec,
         # rather than trusted from the intent that arrived from the pipeline.
         if spec is None:
@@ -999,6 +1041,105 @@ class ExecutionEngine:
         self._notify(trade.trade_id, "blocked", f"[BLOCKED] {reason}")
         return {"executed": False, "trade_id": trade.trade_id, "reason": reason,
                 "state": STATE_BLOCKED, "guard": True}
+
+    def _entry_reward_risk(self, trade: ManagedTrade, reference: float
+                           ) -> tuple[float, float, float] | None:
+        """Reward:risk from a price we would pay, to the final target.
+
+        Returns ``(r, remaining, risk)``, or ``None`` when the question cannot
+        be asked - a plan with no final target, or a reference that sits on the
+        stop (which the caller has already refused).
+
+        ``remaining`` keeps its sign on purpose. For a sell it is
+        ``reference - final``, so a market already past the final target
+        returns a negative number. Taking an absolute value here would turn the
+        worst possible entry into the best-looking one.
+        """
+        final = float(trade.plan.final_target or 0.0)
+        if final <= 0 or not math.isfinite(final):
+            return None
+        try:
+            price = float(reference)
+        except (TypeError, ValueError):
+            return None
+        remaining = (final - price) if trade.side == "buy" else (price - final)
+        risk = abs(price - float(trade.stop))
+        if risk <= 0 or not math.isfinite(risk):
+            return None
+        return remaining / risk, remaining, risk
+
+    def _entry_r_blocked(self, trade: ManagedTrade, *, reference: float,
+                         remaining: float, risk_from_entry: float,
+                         r_at_entry: float) -> dict:
+        """Refuse an entry whose reward from this price is too thin.
+
+        The numbers go into the transition payload as well as the sentence, so
+        a refusal can be audited months later without re-deriving the quote.
+        """
+        final = float(trade.plan.final_target)
+        reason = (
+            f"the remaining reward is too small for the risk: from {reference:g} "
+            f"to the final target {final:g} pays {remaining:.2f}, while the stop "
+            f"at {trade.stop:g} risks {risk_from_entry:.2f} - a reward:risk of "
+            f"{r_at_entry:.2f}, below the {self.min_entry_r:.2f} floor. Below "
+            "that floor the trade loses money at the channel's measured hit "
+            "rate, however good the call was at its published entry")
+        trade.state = STATE_BLOCKED
+        trade.note = reason
+        self._transition(trade, "entry", "below_min_r", reason,
+                         payload={"reference": reference,
+                                  "published_entry": trade.entry,
+                                  "stop": trade.stop,
+                                  "final_target": final,
+                                  "remaining_reward": remaining,
+                                  "risk_from_entry": risk_from_entry,
+                                  "r_at_entry": r_at_entry,
+                                  "min_entry_r": self.min_entry_r})
+        self._save(trade)
+        self._notify(trade.trade_id, "blocked", f"[BLOCKED] {reason}")
+        self.log(f"entry refused at {trade.trade_id}: r {r_at_entry:.2f} < "
+                 f"{self.min_entry_r:.2f} (from {reference:g} to {final:g}, "
+                 f"stop {trade.stop:g}, published entry {trade.entry:g})")
+        return {"executed": False, "trade_id": trade.trade_id, "reason": reason,
+                "state": STATE_BLOCKED, "r_at_entry": r_at_entry,
+                "min_entry_r": self.min_entry_r}
+
+    def _flag_fill_below_gate(self, trade: ManagedTrade) -> None:
+        """Record a fill whose reward:risk fell below the entry floor.
+
+        The gate runs before the order, against a quote; the fill can be worse
+        than that quote. This does not stop management - the position exists,
+        and abandoning it is worse than the thin edge it was opened on - but it
+        puts the number in the record, so a thin fill is visible afterwards
+        instead of having to be inferred from the prices.
+        """
+        if self.min_entry_r <= 0 or trade.fill_price is None:
+            return
+        measured = self._entry_reward_risk(trade, float(trade.fill_price))
+        if measured is None:
+            return
+        r_at_fill, remaining, risk = measured
+        if remaining <= 0 or r_at_fill >= self.min_entry_r:
+            return
+        detail = (
+            f"the fill at {trade.fill_price:g} left a reward:risk of "
+            f"{r_at_fill:.2f} to the final target {trade.plan.final_target:g} "
+            f"(published entry {trade.entry:g}, floor {self.min_entry_r:.2f}). "
+            "The position is still managed, but its edge is thinner than the "
+            "entry rule allows and the slippage is the reason")
+        trade.note = detail
+        self._transition(trade, "fill", "below_min_r", detail,
+                         payload={"fill_price": trade.fill_price,
+                                  "published_entry": trade.entry,
+                                  "stop": trade.stop,
+                                  "final_target": trade.plan.final_target,
+                                  "remaining_reward": remaining,
+                                  "risk_from_entry": risk,
+                                  "r_at_fill": r_at_fill,
+                                  "min_entry_r": self.min_entry_r})
+        self._save(trade)
+        self.log(f"fill below the entry floor at {trade.trade_id}: "
+                 f"r {r_at_fill:.2f} < {self.min_entry_r:.2f}")
 
     def _commit_risk_state(self, trade: ManagedTrade) -> None:
         """Persist the rolled breaker state after the broker has accepted.
@@ -1595,6 +1736,11 @@ class ExecutionEngine:
         blocked = self._fill_beyond_final_target(trade)
         if blocked is not None:
             return blocked
+
+        # The gate ran against a quote; the fill is what we actually paid, and
+        # the whole edge of the trade is the distance from that fill to the
+        # final target. Recorded, not acted on: see the method.
+        self._flag_fill_below_gate(trade)
 
         return {"filled": True, "trade_id": trade.trade_id,
                 "position_id": trade.broker_position_id}

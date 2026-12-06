@@ -601,6 +601,78 @@ Evidence: 6 new tests, and both directions were checked — disabling the deadli
 fails the deadline test, and removing the median floor fails the locked-quote
 test with a buffer of 0.01 instead of 0.20.
 
+#### D1 — shipped: the entry floor
+
+`MIRROR_MIN_ENTRY_R` = **0.9**, applied to every new entry.
+
+    r = (final_target − price_we_would_pay) / (price_we_would_pay − stop)
+
+Measured at pre-trade, from the same quote the order is priced at, so it needs
+no latency assumption and no trust in any stored study. Refused entries are
+recorded as `entry / below_min_r` with the quote, the stop, the final target,
+the remaining reward, the risk, `r`, the floor **and the published entry** in
+the payload — the gap between the published entry and our price is the evidence
+that the call was destroyed by the entry, and it has to survive in the record
+without re-deriving the quote months later.
+
+Three decisions inside it, all of them the doc's own traps:
+
+| trap | how it is handled |
+|---|---|
+| "TP1 hit" is not a property of *this* call | not used at all. Nothing reads announcements, so a TP1 message for the previous call cannot block the next one |
+| the reward side must not be TP1 | it is the **final** target. `hold_to_final` never exits at TP1, so measuring to it would refuse trades with two targets still ahead |
+| must not double-fire with `_fill_beyond_final_target` | the gate refuses to judge a market already at or past the final target (`remaining <= 0`). The pipeline sends that case to a human, and a *fill* that slips past it is `_fill_beyond_final_target`'s story. One trade, one story |
+
+That last one is not only test-preserving: if the quote is past the target but
+the fill comes back better, the trade is fine, and a quote-based refusal would
+have thrown it away. The fill decides.
+
+**The fill is re-checked, and not acted on.** `confirm_fill` computes the same
+ratio from `fill_price` and, when it is below the floor, records
+`fill / below_min_r` and sets the note. It does **not** stop management: the
+position exists, and closing it at a loss to punish the entry is worse than
+managing the thin edge it was opened on. The point is that a thin fill is
+visible afterwards instead of being inferred.
+
+The 0.9 is arithmetic, not taste. Under `hold_to_final` the outcomes are
++36.3 % reaching TP3, −32.2 % stopping before TP1, and 31.5 % reaching TP1 and
+ending at breakeven, so break-even is `0.322 / 0.363 = 0.89`. It is slightly
+conservative for a one-target call, where reaching TP1 *is* reaching the final
+target and the breakeven bucket does not exist; a uniform floor was chosen over
+a per-call-ladder floor because the split is not measured well enough to justify
+two numbers.
+
+**The cost of the gate is decided by latency, and that is now measurable.** At
+the 15 s poll it would have refused 70.9 % of calls; at a perfect fill, 0 %. The
+poll is 3 s now (D3), and this deploy is what turns that claim into data: the
+refusals themselves are the measurement. If most calls are refused at 3 s, the
+latency is still the problem and the gate is only making it visible — which is
+the correct order of operations, because a refused trade costs nothing and a
+0.4R fill costs an R.
+
+**What changed in the tests, and why that is not a cover-up.** Six existing
+tests entered deliberately late — a fill past TP1, or a price with 5.00 of
+reward against a 10-point stop — to exercise the *management* path. The floor
+now refuses those entries before an order exists, so those tests pass
+`min_entry_r=0.0` with a comment saying which rule they are isolating. The
+management behaviour they cover is still reachable and still tested: a quote can
+pass the floor and the fill slip below it, which is exactly what the new
+`test_a_fill_below_the_floor_is_recorded_and_still_managed` does.
+
+The rehearsal in `scripts/simulate_live_config.py` was **not** switched off. It
+reads `MIRROR_MIN_ENTRY_R` from the blueprint like every other production
+number, and three of its expectations changed because the bot's behaviour
+changed: a stop of 18–30 points (r 0.83 → 0.50), 15–20 points of favourable
+drift, and "market already past TP1" are now refused. That last case used to be
+documented as "the gate is gone; the ceiling sizes it to 0.01" and is now
+"r = 0.17 to the final target, under the 0.90 floor" — which is the case this
+whole item was written for.
+
+Evidence: 11 tests in `tests/test_entry_gate.py`. With the gate disabled, the
+four behavioural tests fail (`executed is True`, note empty) and the seven
+structural ones still pass, which is the check that they are testing the gate
+rather than the setup. 783 tests in total.
+
 #### A note on the test suite
 
 Deduplicating the test files removed **26 shadowed copies** of tests across

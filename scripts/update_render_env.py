@@ -73,6 +73,11 @@ DESIRED: dict[str, str] = {
     "MIRROR_MANAGE_EVERY_S": "5",
     "MIRROR_FILL_TIMEOUT_S": "300",
     "MIRROR_STOP_WAIT_S": "600",
+    # The entry gate: refuse a fill whose reward to the FINAL target is less
+    # than 0.9x the risk from that fill. 0.9 is the break-even of the measured
+    # outcome distribution under hold_to_final (0.322 / 0.363). 0 switches it
+    # off; the default here is the on position.
+    "MIRROR_MIN_ENTRY_R": "0.9",
     # pre-trade risk controls
     "MIRROR_MAX_OPEN_POSITIONS": "1",
     "MIRROR_DAILY_LOSS_FRACTION": "0.01",
