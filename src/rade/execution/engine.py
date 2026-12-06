@@ -488,6 +488,12 @@ class ExecutionEngine:
         """
         return {
             "limits": self.limits.describe(),
+            # Reported beside the guards because it is one, even though it is
+            # a price rule rather than an account limit. Without it the
+            # deployed floor can only be inferred from the environment, and an
+            # env var that never reached this service is exactly how the 15 s
+            # poll survived its own fix.
+            "entry_floor_r": self.min_entry_r,
             "last_verdict": (self._last_guard.to_dict()
                              if self._last_guard is not None else None),
             "preflight": self._preflight,

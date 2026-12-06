@@ -1271,6 +1271,15 @@ def start_executor_if_configured(ledger: Any, log: Any = print) -> "ExecutorHand
                 os.getenv("MIRROR_ANNOUNCEMENT_TOLERANCE_PIPS", "2")),
         )
         log(f"pre-trade limits: {engine.limits.describe()}")
+        # Stated at boot for the same reason the limits are: the floor is a
+        # decision, and an environment variable that never arrived is invisible
+        # unless the running process says which value it is enforcing.
+        if engine.min_entry_r > 0:
+            log(f"entry floor: r >= {engine.min_entry_r:.2f} from the price we "
+                "pay to the final target, or the entry is refused")
+        else:
+            log("WARNING: the entry floor is OFF (MIRROR_MIN_ENTRY_R=0), so a "
+                "call whose move has already happened is still copied")
         if engine.limits.describe()["disabled"]:
             log("WARNING: these pre-trade checks are switched off by "
                 f"configuration: {engine.limits.describe()['disabled']}")

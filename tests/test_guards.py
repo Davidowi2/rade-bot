@@ -416,6 +416,9 @@ def test_the_guard_state_reports_what_is_enforced(tmp_path):
     # this test disabled would be hiding one that is off in production.
     assert described["limits"]["disabled"] == ["max_spread", "max_slippage"]
     assert described["limits"]["max_open_positions"] == 1
+    # The entry floor is a rule the operator has to be able to read back from
+    # the running process, not one they have to infer from the environment.
+    assert described["entry_floor_r"] == pytest.approx(0.9)
 
 
 # ---------------------------------------------------------------------------
