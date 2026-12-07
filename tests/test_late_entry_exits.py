@@ -108,8 +108,14 @@ def test_when_breakeven_is_unreachable_the_published_stop_stays(tmp_path):
     stages = [(t.get("stage"), t.get("status")) for t in ledger.transitions(trade_id)]
     assert ("tp1", "stop_move_refused") in stages
 
-def test_the_losing_stop_is_recorded_with_its_reason(tmp_path):
-    """The refusal is in the ledger, so a human can see why the stop moved."""
+def test_the_stop_move_is_recorded_without_claiming_a_rescue(tmp_path):
+    """The ledger says where the stop went, and does not invent a fault.
+
+    `hold_to_final` now asks for breakeven at the first target, so nothing is
+    rescued on an ordinary trade. The wording has to say that: telling an
+    operator a level "is behind our fill" when it *is* the fill is how a log
+    teaches people to stop reading it.
+    """
     broker = FakeBroker()
     engine, ledger, trade_id, _ = _open_late_short(tmp_path, broker)
     broker.bid, broker.ask = 3908.5, 3908.7
@@ -118,8 +124,30 @@ def test_the_losing_stop_is_recorded_with_its_reason(tmp_path):
     notes = [t.get("detail", "") for t in ledger.transitions(trade_id)
              if t.get("status") == "stop_moved_to_breakeven"]
     assert notes, "the move is recorded"
+    assert "behind our fill" not in notes[0], (
+        f"an ordinary breakeven move was described as a rescue: {notes[0]!r}")
+    assert "breakeven" in notes[0]
+    assert "3900" in notes[0], "the final target the trade is still held for"
+
+def test_a_level_really_behind_the_fill_is_still_described_as_a_rescue(tmp_path):
+    """The other policy still asks for TP1, which a late fill has passed.
+
+    `hold_to_final` no longer produces this, but the three-target ladder is
+    still selectable and its TP2 leg moves the stop to TP1. The wording has to
+    stay honest there, or the branch becomes a place where a loss is hidden.
+    """
+    broker = FakeBroker()
+    engine, ledger, trade_id, trade = _open_late_short(tmp_path, broker)
+    leg = trade.plan.legs[0]
+    engine._repair_losing_stop(
+        trade, leg, broker.position_book[0], BrokerQuote(3908.5, 3908.7, datetime.now(timezone.utc)),
+        old_stop=trade.current_stop, fill=3909.0, refused_stop=3910.0)
+
+    notes = [t.get("detail", "") for t in ledger.transitions(trade_id)
+             if t.get("status") == "stop_moved_to_breakeven"]
+    assert notes, "the move is recorded"
     assert "behind our fill" in notes[0]
-    assert "3910" in notes[0] and "breakeven" in notes[0]
+    assert "3910" in notes[0], "the level that was refused is named"
 
 def test_the_notification_says_the_position_is_still_open(tmp_path):
     """A stop move must not read like a close. It is the opposite of a close."""

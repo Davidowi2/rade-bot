@@ -411,12 +411,17 @@ def test_the_confirmed_policy_holds_through_tp1_and_closes_at_tp3():
     assert plan.policy == "hold_to_final"
     assert plan.final_target == 3930
     assert [leg.label for leg in plan.legs] == ["tp1", "tp3"]
-    # TP1 moves the stop to TP1 and closes nothing.
+    # TP1 moves the stop to breakeven and closes nothing.
+    #
+    # It used to move the stop to TP1 itself, which is not a hold: a stop
+    # sitting on the target is at the market the moment the target is touched,
+    # so the first tick back closes the trade there. See the ladder docstring
+    # and the 2026-12-06 trade RADE-3e9bca1c.
     assert plan.legs[0].action == "stop_move"
     assert plan.legs[0].quantity == 0.0
     assert plan.legs[0].closes_quantity is False
-    assert plan.legs[0].stop_after_kind == "target"
-    assert plan.legs[0].stop_after_value == 3910
+    assert plan.legs[0].stop_after_kind == "breakeven"
+    assert plan.legs[0].stop_after_value is None
     # TP2 has no leg at all: it is neither an exit nor a stop move.
     assert all(leg.label != "tp2" for leg in plan.legs)
     # The whole position closes at the final target, via the broker's own TP.
@@ -431,7 +436,10 @@ def test_the_confirmed_policy_with_two_targets_moves_at_tp1_and_closes_at_tp2():
     assert plan.final_target == 3920
     assert [leg.label for leg in plan.legs] == ["tp1", "tp2"]
     assert [leg.action for leg in plan.legs] == ["stop_move", "broker_target"]
-    assert plan.legs[0].stop_after_value == 3910
+    # Breakeven, not the 3910 target: the target is where it exits, not where
+    # the risk is removed.
+    assert plan.legs[0].stop_after_kind == "breakeven"
+    assert plan.legs[0].stop_after_value is None
 
 def test_the_confirmed_policy_with_one_target_invents_no_stop_move():
     plan = build_exit_plan(side="buy", entry=3900, stop=3890,
@@ -1164,12 +1172,14 @@ def test_tp1_moves_the_stop_to_tp1_and_closes_nothing(tmp_path):
     assert outcome["closed_qty"] == 0.0
     assert broker.close_calls == [], "nothing may be closed at TP1"
     assert broker.position_book[0].qty == pytest.approx(FIXED_LOTS), "the position is held"
-    # The stop moves to TP1 itself.
-    assert broker.modify_calls[0]["stop_loss"] == pytest.approx(3910.0)
+    # The stop moves to breakeven - our fill of 3915 - not to TP1. A stop on
+    # the target is at the market the moment the target is touched, so it exits
+    # there; see ladder._hold_to_final_plan and RADE-3e9bca1c.
+    assert broker.modify_calls[0]["stop_loss"] == pytest.approx(3915.0)
     trade = ManagedTrade.from_row(ledger.get_trade(trade_id))
     assert trade.state == STATE_OPEN
     assert trade.legs_done == 1
-    assert trade.current_stop == pytest.approx(3910.0)
+    assert trade.current_stop == pytest.approx(3915.0)
 
 def test_tp2_is_not_an_exit_and_moves_nothing(tmp_path):
     broker = FakeBroker()
@@ -1192,7 +1202,7 @@ def test_tp2_is_not_an_exit_and_moves_nothing(tmp_path):
     assert len(broker.modify_calls) == 1, "the stop moves once, at TP1"
     trade = ManagedTrade.from_row(ledger.get_trade(trade_id))
     assert trade.legs_done == 1
-    assert trade.current_stop == pytest.approx(3910.0)
+    assert trade.current_stop == pytest.approx(3915.0), "breakeven, not TP1"
 
 def test_the_final_target_closes_the_remainder(tmp_path):
     broker = FakeBroker()
@@ -1434,7 +1444,17 @@ def test_a_position_that_no_longer_matches_the_plan_stops_management(tmp_path):
     assert "expects to close" in outcome["reason"]
     assert broker.close_calls == [], "nothing is closed on a plan that does not match"
 
-def test_a_stop_that_would_widen_the_risk_stops_management(tmp_path):
+def test_a_stop_that_would_widen_the_risk_is_never_applied(tmp_path):
+    """A stop must not be moved away from the price, and the ledger says so.
+
+    The stop here already sits better (3905) than breakeven (3915) would put it,
+    so the move is refused. It used to halt management as well, because the
+    general path treated a widening move as a broken plan. Breakeven now goes
+    through the repair path, which keeps the tighter stop *and* keeps managing:
+    freezing the trade would leave a position nobody moves, while the stop it
+    already carries is at least as good as the one the plan asked for. The
+    refusal is still recorded and still notified.
+    """
     broker = FakeBroker()
     engine, ledger, _ = engine_for(tmp_path, broker)
     result = evaluated()
@@ -1442,15 +1462,21 @@ def test_a_stop_that_would_widen_the_risk_stops_management(tmp_path):
     trade_id = trade_id_for(result.event_key)
     engine.confirm_fill(ManagedTrade.from_row(ledger.get_trade(trade_id)))
 
-    # Pretend the stop already sits better than TP1 would put it, so the move
-    # would widen the risk rather than reduce it.
+    # Pretend the stop already sits better than breakeven would put it, so the
+    # move would widen the risk rather than reduce it.
     trade = ManagedTrade.from_row(ledger.get_trade(trade_id))
     trade.current_stop = 3905.0
     broker.bid, broker.ask = 3909.5, 3909.7
 
     outcome = engine.manage_trade(trade)
-    assert outcome["stopped"] is True
-    assert "widen" in outcome["reason"] or "refused" in outcome["reason"]
+    assert outcome.get("stop_refused") is True
+    assert "widen" in outcome["reason"]
+    assert not broker.modify_calls, "the widening move reached the broker"
+    after = ManagedTrade.from_row(ledger.get_trade(trade_id))
+    assert after.current_stop == pytest.approx(3905.0), "the tighter stop was kept"
+    assert after.management_stopped is False, "the trade is still managed"
+    stages = [(t.get("stage"), t.get("status")) for t in ledger.transitions(trade_id)]
+    assert ("tp1", "stop_move_refused") in stages
 
 def test_reconciliation_closes_a_trade_that_ended_while_the_process_was_down(tmp_path):
     broker = FakeBroker()
@@ -1693,7 +1719,7 @@ def test_a_refused_stop_move_is_retried_before_the_trade_advances(tmp_path):
     second = engine.manage_trade(ManagedTrade.from_row(ledger.get_trade(trade_id)))
     assert second.get("stop_moved") is True
     trade = ManagedTrade.from_row(ledger.get_trade(trade_id))
-    assert trade.current_stop == pytest.approx(3910.0)
+    assert trade.current_stop == pytest.approx(3915.0)
     assert trade.legs_done == 1
 
 def test_the_stop_is_read_from_the_live_order_not_the_entry_snapshot(tmp_path):
@@ -1722,7 +1748,7 @@ def test_the_stop_is_read_from_the_live_order_not_the_entry_snapshot(tmp_path):
     position = broker.position_book[0]
     levels = engine._attached_levels(position)
     assert levels.known is True
-    assert levels.stop == pytest.approx(3910.0), "the live stop moved to TP1"
+    assert levels.stop == pytest.approx(3915.0), "the live stop moved to breakeven"
     # The snapshot is deliberately unchanged, so the assertion above can only
     # pass if the level came from the open stop order.
     assert broker.order_book[0].stop_loss == pytest.approx(frozen)
@@ -1917,7 +1943,7 @@ def test_a_trade_resumes_after_a_restart_and_closes_at_the_final_target(tmp_path
     assert broker.position_book == []
     trade = ManagedTrade.from_row(ledger.get_trade(trade_id))
     assert trade.state == STATE_CLOSED
-    assert trade.current_stop == pytest.approx(3910.0)
+    assert trade.current_stop == pytest.approx(3915.0), "breakeven, not TP1"
 
 def test_the_plan_step_is_preserved_from_the_plan_not_the_trade_row(tmp_path):
     """The lot step used to be read from the wrong place and always came back 0.01."""

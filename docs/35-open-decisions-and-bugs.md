@@ -762,3 +762,71 @@ then D2 and B5, then B8, then D6.
    straight to a 3 s poll and skip the experiment.
 2. **D6** — where an alert should land (Telegram, email, a log the operator
    reads).
+
+---
+
+## Part 5 — The first live trade, and what it proved
+
+2026-12-06, the first call after the resume. It made money and it was still
+wrong, in two ways that the suite could not see because the suite tested the
+policy the code claimed rather than the policy it ran.
+
+```
+message 19739   published 23:18:25   received 23:18:26.7   (1.7 s, push)
+sell 0.02       published 3811 / stop 3820 / targets 3800, 3795, 3790
+filled 3804.4   r at the fill = 14.4 / 15.6 = 0.92  (floor 0.90)
+TP1 3800 hit    23:24:21             stop moved to 3800
+closed          23:24:29 at 3800.01  +$8.78
+final target    3790                 would have been +$28.80
+```
+
+### E1. `hold_to_final` exited at TP1 — **high, fixed**
+
+`_hold_to_final_plan` built its first leg as `STOP_TARGET` with
+`stop_after_value = first`, which moves the stop **onto the first target**. At
+the instant price touches that target, a stop sitting on it is at the market, so
+the first tick back closes the position. The docstring said "hold through the
+first target"; the code exited at it, eight seconds later, in the one live trade
+it had ever been given.
+
+The fix is `STOP_BREAKEVEN`: the stop goes to our own fill, which removes the
+risk and leaves the reason for holding intact. The trade above would still be
+open, waiting for 3790.
+
+Two consequences worth recording:
+
+- The status label is unchanged (`stop_moved_to_breakeven`), but the message is
+  now accurate. `_repair_losing_stop` was written to describe a *rescue* — "that
+  level is behind our fill" — and every ordinary hold-to-final move now passes
+  through it, so the wording branches on whether anything was actually rescued.
+- A move that would *widen* the risk no longer halts management; it keeps the
+  tighter stop it already had and keeps managing. That is the repair path's
+  judgement, and it is the safer of the two: freezing the trade would leave a
+  position nobody moves, protected at least as well as the plan asked for. The
+  refusal is still recorded and still notified.
+
+### E2. A broker refusal was believed over the broker's levels — **high, fixed**
+
+The engine sent the move to 3800, the broker answered *"refused"*, and the
+engine deferred. The position then closed at 3800.01 and the broker's own order
+history showed a stop filled there: the move had landed. The ledger kept a stop
+of 3820 — a stop that cannot close a short at 3800.01.
+
+The breakeven path has re-read the levels since 2026-12-03 for exactly this
+reason; the general path had not. Both now ask the broker what it carries before
+concluding anything, and the repair path now also handles the position going
+while the move is in flight, which is RADE-22773cde's failure and was reachable
+again the moment TP1 started routing through it.
+
+### What this says about the suite
+
+788 → 789 tests, and 14 of them changed or were added here. Every one was
+checked in both directions: reverting the ladder fails three, reverting the
+engine fails two. The old suite asserted `stop_after_kind == "target"` — it
+encoded the defect as the expectation, which is why 783 passing tests said
+nothing about the thing that actually happened.
+
+The lesson is not "write more tests". It is that a test asserting the shape of
+a decision cannot tell you whether the decision is right, and the first live
+trade can. Batch 2's acceptance criterion — "one live signal observed end to
+end" — is what surfaced this, in the first hour it was allowed to run.

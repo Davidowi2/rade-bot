@@ -2221,7 +2221,8 @@ class ExecutionEngine:
             losing = (new_stop <= fill) if trade.side == "buy" else (new_stop >= fill)
             if losing:
                 return self._repair_losing_stop(trade, leg, position, quote,
-                                                old_stop, fill, new_stop)
+                                                old_stop, fill, new_stop,
+                                                notify=notify)
 
         # The stop is triggered on the side that closes the position: the bid
         # for a long (a sell stop), the ask for a short (a buy stop). Comparing
@@ -2255,6 +2256,48 @@ class ExecutionEngine:
         except BrokerError as exc:
             return self._defer_stop(trade, leg, str(exc))
         if not applied:
+            # A refusal is not proof the level did not move.
+            #
+            # The first live trade of the week: the broker answered "refused"
+            # for the move to 3800 at 23:24:21, the position closed at 3800.01
+            # eight seconds later, and the broker's own order history showed a
+            # stop filled there. The move had landed. The ledger kept a stop of
+            # 3820, which cannot close a short at 3800.01 - the record and the
+            # account disagreed about where the risk was.
+            #
+            # The breakeven path has re-read the levels since 2026-12-03 for
+            # the same reason. This is the same fault in the general path, and
+            # the fix is the same: ask the broker what it carries.
+            confirmed, observation = self._verify_stop(trade, position, new_stop)
+            if confirmed:
+                trade.current_stop = new_stop
+                self._transition(
+                    trade, leg.label, "stop_updated",
+                    f"the broker refused the move to {new_stop:g} and carries it "
+                    f"anyway: {observation}",
+                    payload={"stop": new_stop, "previous_stop": old_stop,
+                             "refused_but_applied": True})
+                self._save(trade)
+                if notify:
+                    self._notify(
+                        trade.trade_id, f"stop:{leg.label}",
+                        f"[STOP MOVED] {leg.label.upper()} done: the broker "
+                        f"answered the move to {new_stop:g} with a refusal but "
+                        f"carries it. Recorded from the broker, not the call.")
+                return self._ensure_final_target(trade, position)
+            if self._position_for(trade.trade_id) is None:
+                # The position went while the answer was being read. A stop we
+                # asked for is the likely reason, so the ledger is brought to
+                # the level that can explain the close instead of keeping one
+                # that cannot.
+                trade.current_stop = new_stop
+                return self._finish(
+                    trade,
+                    reason=(f"the broker refused the {leg.label} stop move to "
+                            f"{new_stop:g} and the position then closed; the "
+                            f"broker's record shows the close came at that "
+                            f"level"),
+                    close=self._observed_close(trade))
             return self._defer_stop(
                 trade, leg, f"the broker refused the stop move to {new_stop:g}")
 
@@ -2314,7 +2357,7 @@ class ExecutionEngine:
     def _repair_losing_stop(self, trade: ManagedTrade, leg: ExitLeg,
                             position: BrokerPosition, quote,
                             old_stop: float | None, fill: float,
-                            refused_stop: float) -> dict:
+                            refused_stop: float, *, notify: bool = True) -> dict:
         """Replace a stop that would close the trade at a loss with breakeven.
 
         The level the plan wants to move the stop to is behind our fill: the
@@ -2329,6 +2372,11 @@ class ExecutionEngine:
         keeps being managed to its final target.
         """
         reference = float(quote.ask) if trade.side == "sell" else float(quote.bid)
+        # Nothing to rescue when the plan asked for breakeven itself, which is
+        # what `hold_to_final` does at the first target. The wording has to say
+        # so: "the level is behind our fill" about a level that *is* the fill
+        # is the kind of sentence that teaches an operator to stop reading.
+        rescued = abs(float(refused_stop) - float(fill)) > 1e-9
         ok, reason = stop_move_is_risk_reducing(
             side=trade.side, old_stop=old_stop, new_stop=fill, price=reference)
         if not ok:
@@ -2336,12 +2384,20 @@ class ExecutionEngine:
                 item.get("stage") == leg.label
                 and item.get("status") == "stop_move_refused"
                 for item in self.ledger.transitions(trade.trade_id))
-            detail = (
-                f"the {leg.label} stop to {refused_stop:g} was refused: it is behind "
-                f"our fill of {fill:g} and would have closed the trade at a loss. "
-                f"Breakeven is not armable either ({reason}). The stop stays at "
-                f"{old_stop:g} and the position is still managed to the final "
-                f"target {trade.plan.final_target:g}.")
+            if rescued:
+                detail = (
+                    f"the {leg.label} stop to {refused_stop:g} was refused: that "
+                    f"level is behind our fill of {fill:g} and would have closed "
+                    f"the trade at a loss. Breakeven is not armable either "
+                    f"({reason}). The stop stays at {old_stop:g} and the position "
+                    f"is still managed to the final target "
+                    f"{trade.plan.final_target:g}.")
+            else:
+                detail = (
+                    f"the {leg.label} stop could not be moved to breakeven "
+                    f"{fill:g}: {reason}. The stop stays at {old_stop:g} and the "
+                    f"position is still managed to the final target "
+                    f"{trade.plan.final_target:g}.")
             if not already:
                 self._transition(trade, leg.label, "stop_move_refused", detail)
                 self._save(trade)
@@ -2406,7 +2462,20 @@ class ExecutionEngine:
         # an applied change leaves the manager blind to the stop it is now
         # exposed to, so the position is re-read before any conclusion.
         fresh = self._position_for(trade.trade_id)
-        if fresh is None or fresh is POSITIONS_UNREADABLE:
+        if fresh is None:
+            # The position went while the move was in flight, and the stop this
+            # call armed is what took it out. Falling back to the stale position
+            # object would read the level we just wrote as proof that the
+            # position is alive - which is RADE-22773cde over again, with the
+            # ledger saying no step ran when a step closed the trade.
+            trade.current_stop = level
+            return self._finish(
+                trade,
+                reason=(f"the {leg.label} stop move to {level:g} was accepted by "
+                        f"the broker and the position closed on it before the "
+                        f"move could be read back"),
+                close=self._observed_close(trade))
+        if fresh is POSITIONS_UNREADABLE:
             fresh = position
         levels = self._attached_levels(fresh)
         tick = 0.0
@@ -2420,33 +2489,51 @@ class ExecutionEngine:
                 return self._defer_stop(
                     trade, leg,
                     f"the broker refused the breakeven stop at {level:g}")
+            # "None" is not an answer: say which of the three failures it was,
+            # so the retry's log line is worth reading.
+            if not levels.known:
+                problem = "the broker's open orders could not be read"
+            elif levels.stop is None:
+                problem = (f"the broker publishes no stop order for position "
+                           f"{position.id}")
+            else:
+                problem = f"the broker reports a stop of {levels.stop:g}"
             return self._defer_stop(
                 trade, leg,
-                f"the breakeven stop at {level:g} was not confirmed by the broker: "
-                f"it reports {levels.stop!r}")
+                f"the breakeven stop at {level:g} was not confirmed by the "
+                f"broker: {problem}")
         applied_stop = float(levels.stop)
 
         trade.current_stop = applied_stop
         behind = abs(level - fill) > 1e-9
         place = ("breakeven" if not behind else
                  f"{applied_stop:g}, one spread behind breakeven {fill:g}")
+        tail = (f"the position is still managed to the final target "
+                f"{trade.plan.final_target:g}")
+        if rescued:
+            detail = (f"the {leg.label} stop to {refused_stop:g} was refused: that "
+                      f"level is behind our fill of {fill:g} and would have closed "
+                      f"the trade at a loss. The stop was moved to {place} "
+                      f"instead, and {tail}")
+            message = (f"[STOP MOVED] {leg.label.upper()}: the stop to "
+                       f"{refused_stop:g} was refused - that level is behind our "
+                       f"fill of {fill:g} and would have closed the trade at a "
+                       f"loss. The broker-side stop was moved to {place} on "
+                       f"position {position.id}.")
+        else:
+            detail = f"the {leg.label} stop moved to {place}, and {tail}"
+            message = (f"[STOP MOVED] {leg.label.upper()} done: the broker-side "
+                       f"stop moved to {place} on position {position.id}.")
         self._transition(
-            trade, leg.label, "stop_moved_to_breakeven",
-            f"the {leg.label} stop to {refused_stop:g} was refused: that level is "
-            f"behind our fill of {fill:g} and would have closed the trade at a loss. "
-            f"The stop was moved to {place} instead, and the "
-            f"position is still managed to the final target {trade.plan.final_target:g}",
+            trade, leg.label, "stop_moved_to_breakeven", detail,
             payload={"refused_stop": refused_stop, "breakeven_stop": applied_stop,
                      "fill_price": fill, "previous_stop": old_stop})
         self._save(trade)
-        self._notify(
-            trade.trade_id, f"stop:{leg.label}",
-            f"[STOP MOVED] {leg.label.upper()}: the stop to {refused_stop:g} was "
-            f"refused - that level is behind our fill of {fill:g} and would have "
-            f"closed the trade at a loss. The broker-side stop was moved to "
-            f"{place} on position {position.id}. The position "
-            f"is still OPEN and is still managed to the final target "
-            f"{trade.plan.final_target:g}.")
+        if notify:
+            self._notify(
+                trade.trade_id, f"stop:{leg.label}",
+                f"{message} The position is still OPEN and is still managed to "
+                f"the final target {trade.plan.final_target:g}.")
         return self._ensure_final_target(trade, position)
 
     def _stop_buffer(self, quote) -> float:

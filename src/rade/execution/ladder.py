@@ -156,7 +156,13 @@ class ExitPlan:
         parts = []
         for leg in self.legs:
             if leg.action == ACTION_STOP_MOVE:
-                parts.append(f"hold in full, stop to {leg.target:g} once price "
+                if leg.stop_after_kind == STOP_BREAKEVEN:
+                    level = "breakeven"
+                elif leg.stop_after_value is not None:
+                    level = f"{leg.stop_after_value:g}"
+                else:
+                    level = "the stop it already carries"
+                parts.append(f"hold in full, stop to {level} once price "
                              f"passes {leg.target:g}")
                 continue
             if leg.action == ACTION_BROKER_TARGET:
@@ -211,6 +217,22 @@ def _hold_to_final_plan(*, side: str, entry: float, stop: float,
     the final target, which the broker's attached take profit closes. With a
     single target there is nothing to pass on the way, so no earlier stop move
     is invented and the position simply closes there.
+
+    The first leg moves the stop to **breakeven**, not to the first target.
+
+    Moving it to the target was the original reading, and it does not hold
+    anything: at the instant price touches the first target, a stop sitting on
+    that target is at the market, so the first tick back closes the position.
+    The policy says "hold through the first target" and that stop exits at it.
+
+    The first live trade of the week shows the whole failure in eight seconds:
+    RADE-3e9bca1c filled at 3804.4 with the first target at 3800, the target was
+    touched at 23:24:21, the stop was moved to 3800, and the position closed at
+    3800.01 at 23:24:29 for +$8.78 on a call whose final target was 3790 and
+    would have paid +$28.80.
+
+    Breakeven is the level where the trade stops being a loss, which is what
+    "hold in full" needs: risk removed, the reason for holding intact.
     """
     count = len(used)
     final_target = float(used[-1])
@@ -243,8 +265,8 @@ def _hold_to_final_plan(*, side: str, entry: float, stop: float,
             quantity=0.0,
             managed=False,
             action=ACTION_STOP_MOVE,
-            stop_after_kind=STOP_TARGET,
-            stop_after_value=first,
+            stop_after_kind=STOP_BREAKEVEN,
+            stop_after_value=None,
             expected_remaining_after=round(float(size), 8),
         ))
         legs.append(ExitLeg(

@@ -38,9 +38,12 @@ from tests.test_execution import (
     evaluated,
 )
 
-#: The final target of ``THREE_TARGETS``; TP1 is 3910 and the stop moves there.
+#: The final target of ``THREE_TARGETS``. TP1 is 3910, and the stop moves to
+#: *breakeven* when it is passed - the fill is 3915 - because a stop on the
+#: target is at the market and exits there. See ``ladder._hold_to_final_plan``.
 FINAL_TARGET = 3900.0
 TP1 = 3910.0
+BREAKEVEN = 3915.0
 
 
 class PairReplacingBroker(FakeBroker):
@@ -114,7 +117,7 @@ def test_the_stop_move_carries_the_final_target(tmp_path):
 
     assert outcome["stop_moved"] is True
     move = broker.modify_calls[0]
-    assert move["stop_loss"] == pytest.approx(TP1)
+    assert move["stop_loss"] == pytest.approx(BREAKEVEN)
     assert move["take_profit"] == pytest.approx(FINAL_TARGET), (
         "the stop move must carry the target; on its own it drops it")
 
@@ -153,7 +156,7 @@ def test_a_stop_move_that_closes_the_position_is_recorded_as_the_cause(tmp_path)
 
     trade = ManagedTrade.from_row(ledger.get_trade(trade_id))
     assert trade.state == STATE_CLOSED
-    assert trade.current_stop == pytest.approx(TP1), (
+    assert trade.current_stop == pytest.approx(BREAKEVEN), (
         "the stop that closed the trade must be the stop the ledger records")
     assert "closed on it" in trade.note, (
         f"the note must name the stop move as the cause, not 'before any ladder "
