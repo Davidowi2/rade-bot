@@ -213,26 +213,44 @@ def _hold_to_final_plan(*, side: str, entry: float, stop: float,
                         min_lot: float) -> ExitPlan:
     """Build the confirmed policy: hold through the first target, close at the last.
 
-    Two legs at most. The first moves the stop and closes nothing; the second is
-    the final target, which the broker's attached take profit closes. With a
-    single target there is nothing to pass on the way, so no earlier stop move
-    is invented and the position simply closes there.
+    Two legs at most. One moves the stop and closes nothing; the other is the
+    final target, which the broker's attached take profit closes. With one or
+    two targets there is nothing to pass on the way, so no stop move is
+    invented and the position simply closes there.
 
-    The first leg moves the stop to **breakeven**, not to the first target.
+    The stop moves at the **second** target, not the first.
 
-    Moving it to the target was the original reading, and it does not hold
-    anything: at the instant price touches the first target, a stop sitting on
-    that target is at the market, so the first tick back closes the position.
-    The policy says "hold through the first target" and that stop exits at it.
+    Moving it at the first was tried twice and both readings fail.
 
-    The first live trade of the week shows the whole failure in eight seconds:
-    RADE-3e9bca1c filled at 3804.4 with the first target at 3800, the target was
-    touched at 23:24:21, the stop was moved to 3800, and the position closed at
-    3800.01 at 23:24:29 for +$8.78 on a call whose final target was 3790 and
-    would have paid +$28.80.
+    Moving it *to* the first target does not hold anything: at the instant
+    price touches that target, a stop sitting on it is at the market, so the
+    first tick back closes the position. RADE-3e9bca1c filled at 3804.4 with
+    the first target at 3800, the target was touched at 23:24:21, the stop was
+    moved to 3800, and the position closed at 3800.01 eight seconds later for
+    +$8.78 on a call whose final target was 3790 and would have paid +$28.80.
 
-    Breakeven is the level where the trade stops being a loss, which is what
-    "hold in full" needs: risk removed, the reason for holding intact.
+    Moving it to *breakeven* at the first target fails differently, and worse.
+    We do not fill at the published entry: on 2026-12-07 RADE-17b4ea5b filled
+    at 3784.83 with the first target at 3786, because the channel posts after
+    the move has begun. The fill is then *past* the first target, so at the
+    moment the leg fires the market is still above breakeven - and a short's
+    stop must sit above the market. The move was refused, the stop stayed at
+    its original 1R, and the refusal message read like a failure.
+
+    At the second target both problems are gone. TP2 sits 1.0R from the entry
+    on the 2026-12-07 call and 1.40R on the channel's median call, so breakeven
+    is a long way behind the market and arms as a valid stop with room to
+    spare. The first target is simply held through, which is what "hold in
+    full" says.
+
+    The entry floor covers the rest. A fill at TP2 has
+    ``r = (final - TP2) / (TP2 + 1R)``, which is 0.50 on this call and 0.35 on
+    the median call - both far below the 0.9 floor, so such a fill is refused
+    at entry and the stop move cannot be overtaken. The floor stops covering it
+    once TP2 sits within about 0.6R of the entry; below that a fill can land
+    past TP2 and the move is refused. That is not a fault when it happens: the
+    stop then stays at the trade's own 1R, which is the risk it was sized for,
+    and the refusal says so instead of reading like a failure.
     """
     count = len(used)
     final_target = float(used[-1])
@@ -257,18 +275,21 @@ def _hold_to_final_plan(*, side: str, entry: float, stop: float,
             expected_remaining_after=0.0,
         ))
     else:
-        first = float(used[0])
-        legs.append(ExitLeg(
-            label="tp1",
-            target=first,
-            fraction=0.0,
-            quantity=0.0,
-            managed=False,
-            action=ACTION_STOP_MOVE,
-            stop_after_kind=STOP_BREAKEVEN,
-            stop_after_value=None,
-            expected_remaining_after=round(float(size), 8),
-        ))
+        if count >= 3:
+            # The stop move belongs at the second target: the first is held
+            # through in full, and at the second there is real room between
+            # breakeven and the market for the stop to sit in.
+            legs.append(ExitLeg(
+                label="tp2",
+                target=float(used[1]),
+                fraction=0.0,
+                quantity=0.0,
+                managed=False,
+                action=ACTION_STOP_MOVE,
+                stop_after_kind=STOP_BREAKEVEN,
+                stop_after_value=None,
+                expected_remaining_after=round(float(size), 8),
+            ))
         legs.append(ExitLeg(
             label=f"tp{count}",
             target=final_target,

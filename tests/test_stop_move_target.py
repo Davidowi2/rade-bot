@@ -102,16 +102,20 @@ def _open_a_trade(tmp_path, broker):
     return engine, ledger, trade_id
 
 
-def _reach_tp1(broker) -> None:
-    """Price reaches TP1 (3910) for a short: the ask falls to it."""
-    broker.bid, broker.ask = 3909.5, 3909.7
+def _reach_tp2(broker) -> None:
+    """Price reaches TP2 (3905) for a short: the ask falls to it.
+
+    The stop move lives at the second target. At the first it cannot arm: the
+    fill is 3915, so when TP1 3910 prints the market is still above breakeven.
+    """
+    broker.bid, broker.ask = 3904.5, 3904.7
 
 
 def test_the_stop_move_carries_the_final_target(tmp_path):
     """One call, both levels. A stop-only edit is what dropped the target."""
     broker = PairReplacingBroker()
     engine, ledger, trade_id = _open_a_trade(tmp_path, broker)
-    _reach_tp1(broker)
+    _reach_tp2(broker)
 
     outcome = engine.manage_trade(ManagedTrade.from_row(ledger.get_trade(trade_id)))
 
@@ -127,7 +131,7 @@ def test_the_position_keeps_its_target_and_stays_managed(tmp_path):
     broker = PairReplacingBroker()
     engine, ledger, trade_id = _open_a_trade(tmp_path, broker)
     notifier = engine.notifier
-    _reach_tp1(broker)
+    _reach_tp2(broker)
 
     outcome = engine.manage_trade(ManagedTrade.from_row(ledger.get_trade(trade_id)))
 
@@ -150,7 +154,7 @@ def test_a_stop_move_that_closes_the_position_is_recorded_as_the_cause(tmp_path)
     """The ledger must not claim no ladder step ran when one closed the trade."""
     broker = StopClosingBroker()
     engine, ledger, trade_id = _open_a_trade(tmp_path, broker)
-    _reach_tp1(broker)
+    _reach_tp2(broker)
 
     engine.manage_trade(ManagedTrade.from_row(ledger.get_trade(trade_id)))
 
@@ -168,7 +172,7 @@ def test_a_stop_move_that_cannot_be_read_back_is_still_deferred(tmp_path):
     """A read that fails while the position is alive is a retry, not a close."""
     broker = PairReplacingBroker()
     engine, ledger, trade_id = _open_a_trade(tmp_path, broker)
-    _reach_tp1(broker)
+    _reach_tp2(broker)
 
     # The position is still open, but the stop never appears where it was put.
     original = broker.modify_position
@@ -203,8 +207,8 @@ def test_the_breakeven_repair_also_carries_the_target(tmp_path):
     # The fill moves several price units; this test is about the stop move, not
     # about slippage, so it sets its own limit.
     engine.limits = RiskLimits(max_slippage=10.0)
-    # TP1 sits close to the entry, so an adverse fill passes it while staying
-    # inside the slippage limit - which is what makes the planned stop a loss.
+    # The fill lands past TP1, which the entry floor refuses outright; the floor
+    # is switched off above so the repair call site can be reached at all.
     text = "XAUUSD SELL NOW 3915\nSl : 3925\nTp : 3912\nTp : 3905\nTp : 3900"
     result = evaluated(text)
 
@@ -213,8 +217,9 @@ def test_the_breakeven_repair_also_carries_the_target(tmp_path):
     trade_id = trade_id_for(result.event_key)
     engine.confirm_fill(ManagedTrade.from_row(ledger.get_trade(trade_id)))
 
-    # The market is now below our fill, so breakeven is armable.
-    broker.bid, broker.ask = 3910.8, 3911.0
+    # The stop move lives at TP2 (3905), where the market is below our fill and
+    # breakeven is armable.
+    broker.bid, broker.ask = 3904.8, 3905.0
     engine.manage_trade(ManagedTrade.from_row(ledger.get_trade(trade_id)))
 
     assert broker.modify_calls, "the repair path did not run"

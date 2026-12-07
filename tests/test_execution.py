@@ -404,42 +404,46 @@ def test_the_reported_room_uses_the_stored_peak_once_there_is_one(tmp_path):
 # ---------------------------------------------------------------------------
 
 def test_the_confirmed_policy_holds_through_tp1_and_closes_at_tp3():
-    """No partial at TP1 or TP2: one stop move, one exit."""
+    """No partial at TP1 or TP2: one stop move, one exit.
+
+    The stop move is at **TP2**. At TP1 it cannot be made to work: moving it
+    onto the target exits there, and moving it to breakeven cannot arm at all
+    when the fill is past the target - which is the normal case, because the
+    channel posts after the move has started. See ``_hold_to_final_plan``.
+    """
     plan = build_exit_plan(side="buy", entry=3900, stop=3890,
                            targets=[3910, 3920, 3930], size=0.03,
                            lot_step=0.01, min_lot=0.01)
     assert plan.policy == "hold_to_final"
     assert plan.final_target == 3930
-    assert [leg.label for leg in plan.legs] == ["tp1", "tp3"]
-    # TP1 moves the stop to breakeven and closes nothing.
-    #
-    # It used to move the stop to TP1 itself, which is not a hold: a stop
-    # sitting on the target is at the market the moment the target is touched,
-    # so the first tick back closes the trade there. See the ladder docstring
-    # and the 2026-12-06 trade RADE-3e9bca1c.
+    assert [leg.label for leg in plan.legs] == ["tp2", "tp3"]
+    # TP1 is held through in full: it has no leg at all.
+    assert all(leg.label != "tp1" for leg in plan.legs)
+    # TP2 moves the stop to breakeven and closes nothing.
+    assert plan.legs[0].target == 3920
     assert plan.legs[0].action == "stop_move"
     assert plan.legs[0].quantity == 0.0
     assert plan.legs[0].closes_quantity is False
     assert plan.legs[0].stop_after_kind == "breakeven"
     assert plan.legs[0].stop_after_value is None
-    # TP2 has no leg at all: it is neither an exit nor a stop move.
-    assert all(leg.label != "tp2" for leg in plan.legs)
     # The whole position closes at the final target, via the broker's own TP.
     assert plan.legs[1].action == "broker_target"
     assert plan.legs[1].quantity == pytest.approx(0.03)
     assert plan.legs[1].managed is False
 
-def test_the_confirmed_policy_with_two_targets_moves_at_tp1_and_closes_at_tp2():
+def test_the_confirmed_policy_with_two_targets_moves_nothing_and_closes_at_tp2():
+    """Two targets leave nothing to pass, so the trade carries its full risk.
+
+    Holding through the first target is the whole policy here; the stop move
+    exists to make the *last* leg reachable without a full 1R still exposed.
+    """
     plan = build_exit_plan(side="buy", entry=3900, stop=3890,
                            targets=[3910, 3920], size=0.03,
                            lot_step=0.01, min_lot=0.01)
     assert plan.final_target == 3920
-    assert [leg.label for leg in plan.legs] == ["tp1", "tp2"]
-    assert [leg.action for leg in plan.legs] == ["stop_move", "broker_target"]
-    # Breakeven, not the 3910 target: the target is where it exits, not where
-    # the risk is removed.
-    assert plan.legs[0].stop_after_kind == "breakeven"
-    assert plan.legs[0].stop_after_value is None
+    assert [leg.label for leg in plan.legs] == ["tp2"]
+    assert [leg.action for leg in plan.legs] == ["broker_target"]
+    assert plan.legs[0].stop_after_kind == "none"
 
 def test_the_confirmed_policy_with_one_target_invents_no_stop_move():
     plan = build_exit_plan(side="buy", entry=3900, stop=3890,
@@ -1002,7 +1006,8 @@ def test_a_close_whose_history_cannot_be_read_still_closes(tmp_path):
     """An unreadable order history must not hold the close hostage.
 
     Reading the close price is observation. If the broker refuses the history
-    read, the trade still finishes, with the generic reason it always had.
+    read, the trade still finishes - and the note says the cause was not
+    established, rather than naming one it never checked.
     """
     broker = FakeBroker()
     broker.fail_orders = True
@@ -1020,10 +1025,39 @@ def test_a_close_whose_history_cannot_be_read_still_closes(tmp_path):
 
     assert outcome.get("closed") is True
     row = ledger.get_trade(trade_id)
-    assert "attached target or stop took it" in row["note"]
+    assert "closed outside this manager" in row["note"], (
+        "the note named a cause the engine never checked")
+    assert "attached target or stop took it" not in row["note"]
     close_rows = [t for t in ledger.transitions(trade_id) if t["stage"] == "close"]
     assert close_rows
     assert "close" not in (close_rows[-1].get("payload") or {})
+
+def test_a_close_on_the_attached_stop_names_the_level(tmp_path):
+    """The other half: a close the broker did perform is named, with its price.
+
+    Saying "closed outside this manager" about a stop that plainly filled
+    would be the same fault in the opposite direction.
+    """
+    broker = FakeBroker()
+    engine, ledger, _ = engine_for(tmp_path, broker)
+    result = evaluated()
+    engine.execute(result, envelope())
+    trade_id = trade_id_for(result.event_key)
+    trade = ManagedTrade.from_row(ledger.get_trade(trade_id))
+    engine.confirm_fill(trade)
+    position_id = trade.broker_position_id
+
+    broker.order_book.append(BrokerOrder(
+        id=7777, instrument_id=1808, side="buy", qty=FIXED_LOTS,
+        status="Filled", type="stop", filled_qty=FIXED_LOTS,
+        avg_price=3925.0, stop_price=3925.0, position_id=position_id))
+    broker.position_book = [p for p in broker.position_book if p.id != position_id]
+
+    engine.manage_trade(ManagedTrade.from_row(ledger.get_trade(trade_id)))
+
+    row = ledger.get_trade(trade_id)
+    assert "attached stop filled at 3925" in row["note"]
+    assert "outside this manager" not in row["note"]
 
 def test_the_deployed_configuration_copies_the_channels_own_call(tmp_path):
     """The numbers actually deployed must admit the channel's real stop width.
@@ -1154,8 +1188,8 @@ def test_the_management_pass_does_not_submit_the_same_trade_twice(tmp_path):
 
     assert len(broker.place_calls) == 1, "concurrent passes placed two orders"
 
-def test_tp1_moves_the_stop_to_tp1_and_closes_nothing(tmp_path):
-    """The confirmed policy: passing TP1 removes risk, it does not bank profit."""
+def test_the_second_target_moves_the_stop_and_closes_nothing(tmp_path):
+    """The confirmed policy: passing TP2 removes risk, it does not bank profit."""
     broker = FakeBroker()
     engine, ledger, _ = engine_for(tmp_path, broker)
     result = evaluated()
@@ -1164,24 +1198,30 @@ def test_tp1_moves_the_stop_to_tp1_and_closes_nothing(tmp_path):
     engine.confirm_fill(ManagedTrade.from_row(ledger.get_trade(trade_id)))
     assert broker.position_book[0].qty == pytest.approx(FIXED_LOTS)
 
-    # Price reaches TP1 (3910) for a short: the ask falls to 3910.
-    broker.bid, broker.ask = 3909.5, 3909.7
+    # Price reaches TP2 (3905) for a short: the ask falls to it.
+    broker.bid, broker.ask = 3904.5, 3904.7
     outcome = engine.manage_trade(ManagedTrade.from_row(ledger.get_trade(trade_id)))
 
     assert outcome["stop_moved"] is True
     assert outcome["closed_qty"] == 0.0
-    assert broker.close_calls == [], "nothing may be closed at TP1"
+    assert broker.close_calls == [], "nothing may be closed at TP2"
     assert broker.position_book[0].qty == pytest.approx(FIXED_LOTS), "the position is held"
-    # The stop moves to breakeven - our fill of 3915 - not to TP1. A stop on
-    # the target is at the market the moment the target is touched, so it exits
-    # there; see ladder._hold_to_final_plan and RADE-3e9bca1c.
+    # The stop moves to breakeven - our fill of 3915 - not to a target. A stop
+    # on a target is at the market the moment the target is touched, so it
+    # exits there; see ladder._hold_to_final_plan and RADE-3e9bca1c.
     assert broker.modify_calls[0]["stop_loss"] == pytest.approx(3915.0)
     trade = ManagedTrade.from_row(ledger.get_trade(trade_id))
     assert trade.state == STATE_OPEN
     assert trade.legs_done == 1
     assert trade.current_stop == pytest.approx(3915.0)
 
-def test_tp2_is_not_an_exit_and_moves_nothing(tmp_path):
+def test_tp1_is_held_through_and_moves_nothing(tmp_path):
+    """The first target is not an exit and not a stop move: it is a hold.
+
+    Moving the stop here is what produced both live failures - an exit at TP1
+    when the stop sat on the target, and a refusal that read like a fault when
+    the fill was already past it.
+    """
     broker = FakeBroker()
     engine, ledger, _ = engine_for(tmp_path, broker)
     result = evaluated()
@@ -1190,19 +1230,15 @@ def test_tp2_is_not_an_exit_and_moves_nothing(tmp_path):
     engine.confirm_fill(ManagedTrade.from_row(ledger.get_trade(trade_id)))
 
     broker.bid, broker.ask = 3909.5, 3909.7
-    engine.manage_trade(ManagedTrade.from_row(ledger.get_trade(trade_id)))
-
-    # Price reaches TP2 (3905).
-    broker.bid, broker.ask = 3904.8, 3905.0
     outcome = engine.manage_trade(ManagedTrade.from_row(ledger.get_trade(trade_id)))
 
     assert outcome.get("waiting") is True
-    assert outcome["next_target"] == pytest.approx(3900.0)
+    assert outcome["next_target"] == pytest.approx(3905.0)
     assert broker.close_calls == []
-    assert len(broker.modify_calls) == 1, "the stop moves once, at TP1"
+    assert broker.modify_calls == [], "TP1 moved the stop; the policy holds in full"
     trade = ManagedTrade.from_row(ledger.get_trade(trade_id))
-    assert trade.legs_done == 1
-    assert trade.current_stop == pytest.approx(3915.0), "breakeven, not TP1"
+    assert trade.legs_done == 0, "TP1 is not a ladder step any more"
+    assert trade.current_stop == pytest.approx(3925.0), "the published stop is untouched"
 
 def test_the_final_target_closes_the_remainder(tmp_path):
     broker = FakeBroker()
@@ -1295,7 +1331,7 @@ def test_a_restored_final_target_is_read_back(tmp_path):
     trade_id = trade_id_for(result.event_key)
     engine.confirm_fill(ManagedTrade.from_row(ledger.get_trade(trade_id)))
     _drop_attached_target(broker)
-    broker.bid, broker.ask = 3909.5, 3909.7   # past the first target
+    broker.bid, broker.ask = 3904.5, 3904.7   # past the first target
 
     outcome = engine.manage_trade(ManagedTrade.from_row(ledger.get_trade(trade_id)))
 
@@ -1336,7 +1372,7 @@ def test_a_final_target_the_broker_does_not_carry_stops_management(tmp_path):
     trade_id = trade_id_for(result.event_key)
     engine.confirm_fill(ManagedTrade.from_row(ledger.get_trade(trade_id)))
     _drop_attached_target(broker)
-    broker.bid, broker.ask = 3909.5, 3909.7   # past the first target
+    broker.bid, broker.ask = 3904.5, 3904.7   # past the first target
 
     outcome = engine.manage_trade(ManagedTrade.from_row(ledger.get_trade(trade_id)))
 
@@ -1430,7 +1466,7 @@ def test_a_position_that_no_longer_matches_the_plan_stops_management(tmp_path):
     # Something outside this engine reduced the position. TP1 still passes and
     # moves the stop, but the final close can no longer cover the plan.
     broker._replace(broker.position_book[0], qty=0.001)
-    broker.bid, broker.ask = 3909.5, 3909.7
+    broker.bid, broker.ask = 3904.5, 3904.7
     engine.manage_trade(ManagedTrade.from_row(ledger.get_trade(trade_id)))
 
     broker.bid, broker.ask = 3899.8, 3900.0
@@ -1466,7 +1502,7 @@ def test_a_stop_that_would_widen_the_risk_is_never_applied(tmp_path):
     # move would widen the risk rather than reduce it.
     trade = ManagedTrade.from_row(ledger.get_trade(trade_id))
     trade.current_stop = 3905.0
-    broker.bid, broker.ask = 3909.5, 3909.7
+    broker.bid, broker.ask = 3904.5, 3904.7
 
     outcome = engine.manage_trade(trade)
     assert outcome.get("stop_refused") is True
@@ -1476,7 +1512,7 @@ def test_a_stop_that_would_widen_the_risk_is_never_applied(tmp_path):
     assert after.current_stop == pytest.approx(3905.0), "the tighter stop was kept"
     assert after.management_stopped is False, "the trade is still managed"
     stages = [(t.get("stage"), t.get("status")) for t in ledger.transitions(trade_id)]
-    assert ("tp1", "stop_move_refused") in stages
+    assert ("tp2", "stop_move_refused") in stages
 
 def test_reconciliation_closes_a_trade_that_ended_while_the_process_was_down(tmp_path):
     broker = FakeBroker()
@@ -1650,25 +1686,27 @@ def test_each_lifecycle_event_gets_its_own_notification(tmp_path):
     trade_id = trade_id_for(result.event_key)
     engine.confirm_fill(ManagedTrade.from_row(ledger.get_trade(trade_id)))
 
-    broker.bid, broker.ask = 3909.5, 3909.7
+    broker.bid, broker.ask = 3904.5, 3904.7
     engine.manage_trade(ManagedTrade.from_row(ledger.get_trade(trade_id)))
 
     kinds = [text.split("]")[0].strip("[") for text in notifier.sent]
     assert "SIGNAL" in kinds
     assert "ACCEPTED" in kinds
     assert "FILLED" in kinds
-    assert "TP1 PASSED" in kinds
-    # One event, one message. The stop move is described by the TP1 message
+    assert "TP2 PASSED" in kinds
+    # One event, one message. The stop move is described by the TP2 message
     # rather than announced a second time under a different heading.
-    assert kinds.count("TP1 PASSED") == 1
+    assert kinds.count("TP2 PASSED") == 1
     assert "STOP MOVED" not in kinds
 
-    # TP2 is not an exit, so passing it is not a lifecycle event.
+    # TP1 is held through, so passing it is not a lifecycle event either, and
+    # a second pass over the same level sends nothing new.
     broker.bid, broker.ask = 3904.8, 3905.0
     engine.manage_trade(ManagedTrade.from_row(ledger.get_trade(trade_id)))
     kinds = [text.split("]")[0].strip("[") for text in notifier.sent]
+    assert "TP1 PASSED" not in kinds
     assert "TP2 HIT" not in kinds
-    assert kinds.count("TP1 PASSED") == 1
+    assert kinds.count("TP2 PASSED") == 1
 
     # The attached broker target fills the final leg. The manager only sees
     # that the position is gone, and that is still its own event.
@@ -1703,7 +1741,7 @@ def test_a_refused_stop_move_is_retried_before_the_trade_advances(tmp_path):
     engine.confirm_fill(ManagedTrade.from_row(ledger.get_trade(trade_id)))
 
     broker.fail_modify = True
-    broker.bid, broker.ask = 3909.5, 3909.7
+    broker.bid, broker.ask = 3904.5, 3904.7
     first = engine.manage_trade(ManagedTrade.from_row(ledger.get_trade(trade_id)))
 
     assert first.get("retry") is True
@@ -1742,7 +1780,7 @@ def test_the_stop_is_read_from_the_live_order_not_the_entry_snapshot(tmp_path):
     frozen = entry.stop_loss
     assert frozen == pytest.approx(3925.0)
 
-    broker.bid, broker.ask = 3909.5, 3909.7
+    broker.bid, broker.ask = 3904.5, 3904.7
     engine.manage_trade(ManagedTrade.from_row(ledger.get_trade(trade_id)))
 
     position = broker.position_book[0]
@@ -1769,7 +1807,7 @@ def test_an_unreadable_open_order_feed_never_confirms_a_stop_move(tmp_path):
     engine.confirm_fill(ManagedTrade.from_row(ledger.get_trade(trade_id)))
 
     broker.fail_orders = True
-    broker.bid, broker.ask = 3909.5, 3909.7
+    broker.bid, broker.ask = 3904.5, 3904.7
     outcome = engine.manage_trade(ManagedTrade.from_row(ledger.get_trade(trade_id)))
 
     assert outcome.get("retry") is True
@@ -1798,13 +1836,15 @@ def test_reconciliation_refuses_to_judge_levels_it_cannot_read(tmp_path):
     assert trade.state == STATE_REVIEW
     assert "could not be read" in trade.note
 
-def test_a_fill_beyond_tp1_never_arms_a_losing_stop(tmp_path):
-    """A late fill must not turn the trader's TP1 into our stop-loss.
+def test_a_fill_beyond_tp1_is_held_in_full_without_a_refusal(tmp_path):
+    """A fill past the first target must not produce a refusal.
 
-    TP1 is on the profit side of his entry. If our fill is already past it,
-    arming a stop there would close this trade at a loss within minutes. Here
-    the market is still above our short fill, so even breakeven would trigger
-    immediately; the published stop stays and the trade is still managed.
+    TP1 is on the profit side of the trader's entry. If our fill is already
+    past it, a stop at breakeven sits behind the market and cannot be armed,
+    so attempting the move can only fail - and it wrote a refusal into the
+    ledger and sent "[STOP NOT MOVED]" to the operator, who read it as a fault
+    and closed the position by hand. The stop move belongs at TP2; at TP1
+    nothing is attempted, so nothing is claimed and nothing alarms.
     """
     broker = FakeBroker(bid=3915.0, ask=3915.2)
     # The fill is deliberately past TP1, which means the entry floor would
@@ -1827,18 +1867,22 @@ def test_a_fill_beyond_tp1_never_arms_a_losing_stop(tmp_path):
     outcome = engine.confirm_fill(ManagedTrade.from_row(ledger.get_trade(trade_id)))
     assert outcome.get("filled") is True
 
-    # The first management pass moves the stop to TP1 and closes nothing.
+    # The first management pass reaches TP1, which is behind the fill. It must
+    # do nothing: no move, no refusal, no claim.
     broker.bid, broker.ask = 3911.4, 3911.6
     moved = engine.manage_trade(ManagedTrade.from_row(ledger.get_trade(trade_id)))
 
-    assert moved.get("stop_refused") is True
+    assert moved.get("waiting") is True
+    assert moved.get("stop_refused") is None, (
+        "TP1 produced a refusal; with the fill past the target the move cannot "
+        "succeed, so it must not be attempted")
     assert broker.close_calls == []
-    assert broker.modify_calls == [], "neither the losing stop nor an unarmable breakeven"
+    assert broker.modify_calls == [], "TP1 moved the stop; the policy holds in full"
     trade = ManagedTrade.from_row(ledger.get_trade(trade_id))
     assert trade.current_stop == pytest.approx(3925.0), "the published stop stayed"
     statuses = [item["status"] for item in ledger.transitions(trade_id)]
-    assert "stop_move_refused" in statuses
-    assert "stop_updated" not in statuses, "the losing stop was still armed"
+    assert "stop_move_refused" not in statuses
+    assert "stop_updated" not in statuses, "a stop was armed at TP1"
 
 def test_a_fill_beyond_the_final_target_stops_before_any_leg(tmp_path):
     """A fill already at the target the trade exists to reach leaves nothing to do."""
@@ -1875,7 +1919,7 @@ def test_a_stop_that_keeps_failing_eventually_asks_a_human(tmp_path):
     trade_id = trade_id_for(result.event_key)
 
     broker.fail_modify = True
-    broker.bid, broker.ask = 3909.5, 3909.7
+    broker.bid, broker.ask = 3904.5, 3904.7
     outcome = engine.manage_trade(ManagedTrade.from_row(ledger.get_trade(trade_id)))
     for _ in range(engine.max_stop_attempts + 2):
         if outcome.get("stopped"):
@@ -1911,7 +1955,7 @@ def test_a_stop_move_leg_survives_a_restart(tmp_path):
                                 notifier=RecordingNotifier(), log=lambda line: None,
                                 fixed_lots=FIXED_LOTS,
                                 max_trade_risk_usd=MAX_RISK_USD)
-    broker.bid, broker.ask = 3909.5, 3909.7
+    broker.bid, broker.ask = 3904.5, 3904.7
     outcome = restarted.manage_trade(ManagedTrade.from_row(ledger.get_trade(trade_id)))
 
     assert outcome["stop_moved"] is True
@@ -1925,7 +1969,7 @@ def test_a_trade_resumes_after_a_restart_and_closes_at_the_final_target(tmp_path
     trade_id = trade_id_for(result.event_key)
     engine.confirm_fill(ManagedTrade.from_row(ledger.get_trade(trade_id)))
 
-    broker.bid, broker.ask = 3909.5, 3909.7
+    broker.bid, broker.ask = 3904.5, 3904.7
     engine.manage_trade(ManagedTrade.from_row(ledger.get_trade(trade_id)))
 
     # Everything is thrown away except the ledger and the broker.
@@ -1966,7 +2010,7 @@ def test_manage_counts_a_stop_move_separately_from_a_close(tmp_path):
     engine.confirm_fill(ManagedTrade.from_row(
         ledger.get_trade(trade_id_for(result.event_key))))
 
-    broker.bid, broker.ask = 3909.5, 3909.7
+    broker.bid, broker.ask = 3904.5, 3904.7
     summary = engine.manage()
 
     assert summary["stops_moved"] == 1

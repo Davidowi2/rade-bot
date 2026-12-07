@@ -1979,19 +1979,31 @@ class ExecutionEngine:
                     "reason": "the broker's positions could not be read; the trade "
                               "is left open and retried on the next pass"}
         if position is None:
-            # The position is gone. Which leg took it out matters: a position
-            # that closed before any step ran was taken out by the broker's
-            # own attached target or stop, not by this manager, and the
-            # record must say so rather than implying the ladder completed.
+            # The position is gone. The record must say what was checked and
+            # nothing more.
+            #
+            # On 2026-12-07 this note read "the broker's attached target or
+            # stop took it" while both attached orders sat cancelled with zero
+            # filled, and a market order had closed the position from outside
+            # this manager. The note asserted a cause it had not verified, and
+            # that is the same defect as a study that cannot be trusted: the
+            # record disagrees with the account, and the next post-mortem
+            # starts from a false premise.
             close = self._observed_close(trade)
-            if trade.legs_done == 0:
-                reason = ("the position closed at the broker before any ladder "
-                          "step ran; the broker's attached target or stop took it")
+            if close is None:
+                cause = ("the broker's record shows no filled stop or target "
+                         "for this position, so it was closed outside this "
+                         "manager - by hand, by the broker, or by an order this "
+                         "engine did not place")
+            elif close.get("kind") == "stop":
+                cause = f"the broker's attached stop filled at {close['price']:g}"
             else:
-                reason = (f"the position closed at the broker after "
-                          f"{trade.legs_done} ladder step(s); the remainder was "
-                          "taken by the stop or target attached at the broker, "
-                          "not by this manager")
+                cause = f"the broker's attached target filled at {close['price']:g}"
+            if trade.legs_done == 0:
+                reason = f"the position closed before any ladder step ran; {cause}"
+            else:
+                reason = (f"the position closed after {trade.legs_done} ladder "
+                          f"step(s); {cause}")
             return self._finish(trade, reason=reason, close=close)
 
         # The broker's quantity is the truth about what has already closed. A
@@ -2395,8 +2407,9 @@ class ExecutionEngine:
             else:
                 detail = (
                     f"the {leg.label} stop could not be moved to breakeven "
-                    f"{fill:g}: {reason}. The stop stays at {old_stop:g} and the "
-                    f"position is still managed to the final target "
+                    f"{fill:g}: {reason}. The stop stays at {old_stop:g}, which "
+                    f"is the risk this trade was sized for, and the position is "
+                    f"still managed to the final target "
                     f"{trade.plan.final_target:g}.")
             if not already:
                 self._transition(trade, leg.label, "stop_move_refused", detail)
@@ -2408,7 +2421,11 @@ class ExecutionEngine:
                     f"stays at {old_stop:g}: the level the plan wants ({refused_stop:g}) "
                     f"is behind our fill of {fill:g}, and breakeven is not armable "
                     f"({reason}). The position is still OPEN and is still managed "
-                    f"to the final target {trade.plan.final_target:g}.")
+                    f"to the final target {trade.plan.final_target:g}. "
+                    f"This is not a fault and needs no action: the risk is the "
+                    f"stop that is already attached ({self._risk_text(trade, old_stop)}), "
+                    f"which is what the trade was sized for. Leave it to its stop "
+                    f"and target.")
             return {"stop_refused": True, "trade_id": trade.trade_id,
                     "leg": leg.label, "stop": old_stop, "reason": reason}
 
