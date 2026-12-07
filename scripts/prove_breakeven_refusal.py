@@ -71,8 +71,14 @@ def main() -> int:
         print(f"  {leg.label:4s} action={leg.action:14s} "
               f"target={leg.target:g}  stop_after={leg.stop_after_kind}")
     print()
+    # R is measured from the published entry to the published stop, which is
+    # how the channel quotes its levels. On this call 1R is 10 points, so TP2
+    # at 3780 sits 1.0R in - not the 1.40R the median call has.
+    r_in = (PUBLISHED_ENTRY - TP2) / (STOP - PUBLISHED_ENTRY)
     print("TP1 has no leg: it is held through in full. The stop move sits at")
-    print(f"TP2 {TP2:g}, which is 1.40R in.")
+    print(f"TP2 {TP2:g}, which is {r_in:.2f}R in "
+          f"({PUBLISHED_ENTRY - TP2:g} points from the entry, "
+          f"1R being {STOP - PUBLISHED_ENTRY:g}).")
 
     rule("2. at TP1 - nothing is attempted")
     at_tp1 = [leg for leg in plan.legs if leg.target == TP1]
