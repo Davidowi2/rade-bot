@@ -81,12 +81,28 @@ DESIRED: dict[str, str] = {
     # pre-trade risk controls
     "MIRROR_MAX_OPEN_POSITIONS": "1",
     "MIRROR_DAILY_LOSS_FRACTION": "0.01",
+    # A fixed dollar ceiling on the day's loss, applied alongside the fraction.
+    # Whichever gives the HIGHER floor wins, so this can only tighten the
+    # breaker. Needed because the fraction scales with the account: 1% of the
+    # 100,995 Plexy demo balance is 1,010, which is not a risk limit anyone
+    # meant to set. At 0.02 lots a full stop is about 30, so 150 is five
+    # losing trades.
+    "MIRROR_MAX_DAILY_LOSS_USD": "150",
     "MIRROR_MAX_DRAWDOWN_FRACTION": "0.0335",
     "MIRROR_MAX_SPREAD": "1.0",
-    # Off: the order is sized from the price it will actually get, so a drifted
-    # entry gives a smaller position at the same dollar risk instead of a
-    # refusal. The "entry past the first target" case is refused in the pipeline.
+    # Slippage, measured as movement AGAINST us from the published entry only.
+    #
+    # The points ceiling stays off. Measured over the 13 fills on the ledger
+    # (2026-12-08) the drift is 0.20-9.44 points with a median of 6.60 - a
+    # 2.0-point cap would refuse 10 of 13 and a 10.0-point cap would refuse
+    # none, so the unit cannot separate a bad entry from an ordinary one.
     "MIRROR_MAX_SLIPPAGE": "0",
+    # The ratio can. Drift as a multiple of the published stop distance is
+    # 0.02-0.94 for eleven of those fills, 1.16 for one, and 2.32 for
+    # RADE-2dfcba89 - the trade that filled 9.27 points past a 4-point stop and
+    # lost 26.92 on a call sized for 8.00. At 1.0 the market may not already
+    # have moved further against us than the entire stop.
+    "MIRROR_MAX_SLIPPAGE_R": "1.0",
 }
 
 

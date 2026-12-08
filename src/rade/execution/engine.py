@@ -50,6 +50,8 @@ from rade.execution.guards import (
     RiskLimits,
     RiskSnapshot,
     RiskState,
+    adverse_drift,
+    daily_loss_floor,
     evaluate as evaluate_guards,
     utc_day,
 )
@@ -581,8 +583,9 @@ class ExecutionEngine:
             floor = peak * (1.0 - limits.max_drawdown_fraction)
             out["drawdown_floor"] = round(floor, 2)
             out["drawdown_room"] = round(value - floor, 2)
-        if day_start > 0 and limits.daily_loss_fraction > 0:
-            floor = day_start * (1.0 - limits.daily_loss_fraction)
+        floor_rule = daily_loss_floor(limits, day_start)
+        if floor_rule is not None:
+            floor, _how = floor_rule
             out["daily_floor"] = round(floor, 2)
             out["daily_room"] = round(value - floor, 2)
         return out
@@ -952,7 +955,9 @@ class ExecutionEngine:
 
         spread = float(quote.ask) - float(quote.bid)
         reference = float(quote.ask) if trade.side == "buy" else float(quote.bid)
-        slippage = abs(reference - float(trade.entry)) if trade.entry else 0.0
+        # Only movement *against* us counts as slippage - see adverse_drift for
+        # why the absolute distance was the wrong measure here.
+        slippage = adverse_drift(trade.side, float(trade.entry or 0.0), reference)
 
         # The pipeline checked the stop against the quote it held at intake.
         # This is a second quote, read later, and in that gap the market can
@@ -1020,6 +1025,11 @@ class ExecutionEngine:
             open_positions=len(others),
             spread=spread,
             slippage=slippage,
+            # The stop distance the channel published. Without it the drift is
+            # a bare number: 9 points is fine on a 20-point stop and fatal on a
+            # 4-point one, which is exactly the difference between the 1.16 and
+            # the 2.32 in the ledger.
+            stop_distance=abs(float(trade.entry or 0.0) - float(trade.stop)),
             paused=paused,
             pause_reason=pause_reason,
         )

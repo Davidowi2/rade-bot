@@ -21,6 +21,8 @@ from rade.execution.guards import (
     RiskLimits,
     RiskSnapshot,
     RiskState,
+    adverse_drift,
+    daily_loss_floor,
     evaluate,
     utc_day,
 )
@@ -532,3 +534,162 @@ def test_the_startup_read_reports_unreadable_equity(tmp_path):
 
     assert report["readable"] is False
     assert any("equity" in problem for problem in report["problems"])
+
+
+# ---------------------------------------------------------------------------
+# slippage, measured as movement against us
+# ---------------------------------------------------------------------------
+#
+# The incident: on 2026-12-07 RADE-2dfcba89 filled at 3765.27 against a
+# published entry of 3756. The call was a 4-point stop and $8.00 of risk; the
+# fill made it 13.27 points and $26.42, and it stopped out for -$26.92.
+#
+# The guard was off, so nothing looked at that 9.21-point drift. Switching it
+# back on as it stood would not have helped either: it measured the *absolute*
+# distance from the published entry, and this channel's good fills land 5-7
+# points better than that. It would have refused the winning trades and, at a
+# loose enough setting, waved this one through.
+
+
+@pytest.mark.parametrize("side, entry, reference, expected", [
+    # A buy filled below the published entry is better than published: no risk.
+    ("buy", 3756.0, 3750.0, 0.0),
+    ("buy", 3756.0, 3756.0, 0.0),
+    # A buy filled above it has paid more, so the stop is further away.
+    ("buy", 3756.0, 3765.27, pytest.approx(9.27)),
+    # The mirror image for a sell.
+    ("sell", 3790.0, 3797.0, 0.0),
+    ("sell", 3790.0, 3790.0, 0.0),
+    ("sell", 3790.0, 3784.83, pytest.approx(5.17)),
+])
+def test_slippage_counts_only_movement_against_us(side, entry, reference, expected):
+    assert adverse_drift(side, entry, reference) == expected
+
+
+def test_a_fill_better_than_published_is_not_slippage_however_far():
+    """A fill on the favourable side must never count, at any distance.
+
+    The old absolute measure could not tell these apart from the bad ones, which
+    is why rearming it as it stood would have refused the good trades.
+    """
+    # A sell is better when it sells higher than published.
+    assert adverse_drift("sell", 3790.0, 3803.0) == 0.0
+    # A buy is better when it buys lower than published.
+    assert adverse_drift("buy", 3756.0, 3743.0) == 0.0
+
+
+def test_a_fill_on_the_wrong_side_is_adverse_however_small():
+    # Selling below the published entry is selling for less.
+    assert adverse_drift("sell", 3790.0, 3783.0) == pytest.approx(7.0)
+    assert adverse_drift("buy", 3756.0, 3765.27) == pytest.approx(9.27)
+
+
+def test_an_unknown_entry_cannot_produce_slippage():
+    # Fail closed would be wrong here: with no published entry there is nothing
+    # to drift from, and inventing a number would block every such trade.
+    assert adverse_drift("buy", 0.0, 3765.0) == 0.0
+
+
+def test_the_december_fill_is_refused_on_the_ratio():
+    """The exact numbers from RADE-2dfcba89.
+
+    9.27 points of drift on a 4-point stop is 2.32 of the stop: entering there
+    risked 26.42 on a call sized for 8.00.
+    """
+    limits = RiskLimits(max_slippage_r=1.0)
+    drift = adverse_drift("buy", 3756.0, 3765.27)
+    verdict = evaluate(limits, snapshot(slippage=drift, stop_distance=4.0))
+    assert verdict.allowed is False
+    assert "2.32 of the entire 4 stop" in verdict.reason
+    assert "several times what the call was sized for" in verdict.reason
+
+
+def test_the_same_drift_is_fine_on_a_wide_stop():
+    """The ratio is the point: 9.27 is fatal on a 4-point stop, ordinary on 20."""
+    limits = RiskLimits(max_slippage_r=1.0)
+    verdict = evaluate(limits, snapshot(slippage=9.27, stop_distance=20.0))
+    assert verdict.allowed is True
+
+
+def test_the_ledger_ratio_separates_the_bad_fill_from_the_rest():
+    """Every fill on record, against a 1.0 limit.
+
+    Measured from the live ledger on 2026-12-08: 13 fills, adverse drift
+    0.20-9.44, ratio 0.02-2.32. Exactly one exceeds 1.0 twice over, and one
+    other exceeds it - the two where the market had run furthest before the
+    order went out.
+    """
+    limits = RiskLimits(max_slippage_r=1.0)
+    ratios = [0.11, 0.94, 0.61, 1.16, 0.17, 0.46, 0.24, 0.79, 0.79, 0.73,
+              0.52, 2.32, 0.02]
+    blocked = [r for r in ratios
+               if not evaluate(limits, snapshot(slippage=r, stop_distance=1.0)).allowed]
+    assert blocked == [1.16, 2.32]
+
+
+def test_a_fill_inside_the_ratio_still_trades():
+    limits = RiskLimits(max_slippage_r=1.0)
+    verdict = evaluate(limits, snapshot(slippage=1.5, stop_distance=2.0))
+    assert verdict.allowed is True
+
+
+# ---------------------------------------------------------------------------
+# the daily breaker: a dollar ceiling alongside the fraction
+# ---------------------------------------------------------------------------
+
+
+def test_a_dollar_ceiling_beats_the_fraction_on_a_large_account():
+    """1% of 100,000 is 1,000, which is not what "stop risking it" means."""
+    limits = RiskLimits(daily_loss_fraction=0.01, max_daily_loss_usd=150.0)
+    floor, how = daily_loss_floor(limits, 100_000.0)
+    assert floor == pytest.approx(99_850.0)
+    assert "150" in how
+
+
+def test_the_tighter_rule_always_wins():
+    """Adding a second rule may only tighten the breaker, never loosen it.
+
+    A huge dollar ceiling must not override a tight fraction, and a loose
+    fraction must not override a tight ceiling.
+    """
+    loose_dollars = RiskLimits(daily_loss_fraction=0.01, max_daily_loss_usd=5_000.0)
+    assert daily_loss_floor(loose_dollars, 100_000.0)[0] == pytest.approx(99_000.0)
+
+    tight_dollars = RiskLimits(daily_loss_fraction=0.20, max_daily_loss_usd=150.0)
+    assert daily_loss_floor(tight_dollars, 100_000.0)[0] == pytest.approx(99_850.0)
+
+
+def test_the_fraction_still_works_when_no_ceiling_is_set():
+    limits = RiskLimits(daily_loss_fraction=0.01)
+    assert daily_loss_floor(limits, 10_000.0)[0] == pytest.approx(9_900.0)
+
+
+def test_a_ceiling_works_alone():
+    limits = RiskLimits(daily_loss_fraction=0.0, max_daily_loss_usd=150.0)
+    assert daily_loss_floor(limits, 10_000.0)[0] == pytest.approx(9_850.0)
+
+
+def test_neither_rule_configured_reports_no_floor():
+    assert daily_loss_floor(RiskLimits(daily_loss_fraction=0.0), 10_000.0) is None
+
+
+def test_the_dollar_ceiling_blocks_at_its_floor():
+    limits = RiskLimits(daily_loss_fraction=0.01, max_daily_loss_usd=150.0)
+    # Day opened at 100,000: the ceiling puts the floor at 99,850.
+    assert evaluate(limits, snapshot(equity=99_851.0,
+                                     day_start_equity=100_000.0)).allowed is True
+    verdict = evaluate(limits, snapshot(equity=99_850.0,
+                                        day_start_equity=100_000.0))
+    assert verdict.allowed is False
+    assert "99,850" in verdict.reason.replace(",", "") or "99850" in verdict.reason
+
+
+def test_the_status_room_uses_the_same_floor_as_the_guard(tmp_path):
+    """The dashboard must not report a floor the order is not refused on."""
+    engine, _, _ = engine_for(tmp_path)
+    engine.limits = RiskLimits(daily_loss_fraction=0.01, max_daily_loss_usd=150.0)
+
+    room = engine._risk_room(100_000.0)
+    guard = daily_loss_floor(engine.limits, 100_000.0)[0]
+
+    assert room["daily_floor"] == pytest.approx(guard, abs=0.01)
