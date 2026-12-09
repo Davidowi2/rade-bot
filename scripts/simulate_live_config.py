@@ -276,10 +276,12 @@ def sweep_stop_distance(tmp: Path) -> None:
     lot arithmetic and the entry floor decide this.
 
     The reward to the final target is fixed at 15.00, so the stop distance *is*
-    the reward:risk. Up to 15 points r >= 1.00 and the order goes out; at 18
-    points r = 0.83, under the 0.90 floor, and the entry rule refuses it. Past
-    30 points the ceiling refuses it on size, which it always did - the two
-    refusals now meet in the middle.
+    the reward:risk. Up to 15 points r >= 1.00 and the order goes out at the
+    configured 0.02. From 18 to 30 points r is still above the 0.40 floor
+    (0.83 down to 0.50) but the ceiling no longer fits 0.02, so the order is
+    fitted down to the 0.01 minimum and still goes out. Past 30 points the
+    ceiling refuses it on size, which it always did - the floor only takes over
+    again at 40 points, where r = 0.38.
     """
     for stop_distance in (3, 5, 8, 10, 12, 15, 18, 20, 25, 30, 32, 35, 40, 50):
         world = World(tmp / f"stop{stop_distance}")
@@ -287,10 +289,13 @@ def sweep_stop_distance(tmp: Path) -> None:
         result, outcome = world.deliver(sell_call(entry, stop, 3905, 3900),
                                         market=quote(entry))
         # 0.02 is the cap; below a 15-point stop the ceiling would allow more
-        # and the cap refuses to let it. Above it the reward, then the
-        # ceiling, refuse the order entirely.
+        # and the cap refuses to let it. Above it the size is fitted down to
+        # the minimum rather than refused, and past 30 points it is refused.
         if stop_distance <= 15:
             expect_lots = RISK.fixed_lots
+            expect_placed = True
+        elif stop_distance <= 30:
+            expect_lots = 0.01
             expect_placed = True
         else:
             expect_lots = None
@@ -311,11 +316,13 @@ def sweep_drift(tmp: Path) -> None:
     not in refusal - until the drift has taken so much of the move that what is
     left no longer pays for the risk. That is a different limit from the size
     ceiling and it arrives first: at 15 points of favourable drift the short
-    has 20.00 left to earn against a 25.00 stop, which is r = 0.80.
+    has 20.00 left to earn against a 25.00 stop, which is r = 0.80 - above the
+    0.40 floor, so it is copied at the minimum lot. At 25 points r = 0.29, and
+    the size ceiling has already refused it.
 
     The targets are deliberately far away (3885/3880) so the *first* target is
-    never the thing that stops the copy. Under ``hold_to_final`` it is not an
-    exit at all, and the entry rule measures to the last target.
+    never the thing that stops the copy. The entry rule measures to the last
+    target, which is what the trailing policy exits at.
     """
     for drift in (0.0, 1.0, 2.0, 3.0, 5.0, 8.0, 10.0, 15.0, 20.0, 25.0, 30.0):
         world = World(tmp / f"drift{drift}")
@@ -326,13 +333,13 @@ def sweep_drift(tmp: Path) -> None:
         # The stop is a level, not a distance, so a lower market widens it.
         effective_stop = stop - (entry - drift)
         reward_left = (entry - drift) - 3880
-        if drift <= 10.0:
+        if drift <= 20.0:
+            # r falls from 3.50 to 0.50; the last two are still above the floor
+            # and are fitted down to the minimum lot rather than refused.
             expect, expect_placed = "paper_intent", True
-        elif drift <= 20.0:
-            # The entry floor: r = 20/25 at 15 points and 15/30 at 20.
-            expect, expect_placed = "paper_intent", False
         else:
-            # Past 30 points the ceiling refuses it in the pipeline first.
+            # Past 30 points of stop the ceiling refuses it in the pipeline
+            # first, before the entry rule is ever consulted.
             expect, expect_placed = "blocked", False
         case(f"price ran {drift:>4.1f} points in our favour", expect=expect,
              result=result, outcome=outcome, expect_placed=expect_placed,
@@ -416,7 +423,7 @@ def failure_modes(tmp: Path) -> None:
                                     market=quote(3858))
     case("market already past TP1", expect="paper_intent", result=result,
          outcome=outcome, expect_placed=False,
-         note="r = 0.17 to the final target, under the 0.90 floor")
+         note="r = 0.17 to the final target, under the 0.40 floor")
 
     # 8. the market is beyond the final target
     world = World(tmp / "past_final")

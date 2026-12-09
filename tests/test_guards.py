@@ -420,7 +420,8 @@ def test_the_guard_state_reports_what_is_enforced(tmp_path):
     assert described["limits"]["max_open_positions"] == 1
     # The entry floor is a rule the operator has to be able to read back from
     # the running process, not one they have to infer from the environment.
-    assert described["entry_floor_r"] == pytest.approx(0.9)
+    # 0.4 is the break-even of the trailing policy's outcome distribution.
+    assert described["entry_floor_r"] == pytest.approx(0.4)
 
 
 # ---------------------------------------------------------------------------

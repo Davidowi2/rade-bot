@@ -375,7 +375,7 @@ class ExecutionEngine:
                  fill_timeout_s: float = 300.0,
                  max_stop_attempts: int = 10,
                  stop_wait_s: float = 600.0,
-                 min_entry_r: float = 0.9,
+                 min_entry_r: float = 0.4,
                  limits: RiskLimits | None = None,
                  duplicate_window_s: float = 900.0,
                  exit_policy: str = POLICY_TRAIL_TO_TARGET,
@@ -405,18 +405,27 @@ class ExecutionEngine:
         #: we would actually pay to the final target, against the distance from
         #: that price to the stop. Below this the trade is priced to lose.
         #:
-        #: 0.9 is not a preference, it is arithmetic. Under the old
-        #: ``hold_to_final`` a call that reached the first target but not the
-        #: last ended at breakeven, so the outcomes were +r (36.3 %), -1R
-        #: (32.2 %) and 0R (31.5 %), and break-even was 0.322 / 0.363 = 0.89.
+        #: 0.4 is arithmetic, and it belongs to ``trail_to_target``. Under that
+        #: policy a call has four outcomes: never reach TP1 (-1R), reach TP1 and
+        #: stop at breakeven (0R), reach TP2 and stop there (r2), reach the final
+        #: target (r3). With the channel's own measured TP1 reach rate of 79.4 %
+        #: over twelve months, and the conditional shape from the resolved shadow
+        #: calls (P(final|TP1) = 17/33, P(TP2 only|TP1) = 7/33, median
+        #: r2/r3 = 1.40/2.25), expected value is 0.513 * r3 - 0.206, which is
+        #: zero at r3 = 0.40.
         #:
-        #: It is kept at 0.89 now that the stop trails onto the second target,
-        #: because the new policy can only raise what a call that falls short is
-        #: worth - a call that reaches the second target now pays the second
-        #: target instead of nothing. The floor derived from the *old* outcome
-        #: distribution is therefore conservative under the new one, and
-        #: loosening an entry gate without measuring it is how the last change
-        #: went wrong.
+        #: The floor used to be 0.9, which was the break-even of ``hold_to_final``
+        #: (0.322 / 0.363 = 0.89). That policy paid nothing at all for a call
+        #: that reached TP1 and pulled back, so it needed almost a full 1R still
+        #: on the table to be worth taking. ``trail_to_target`` parks the stop on
+        #: the target the call has passed, so the same call now pays the target
+        #: instead of zero and the entry no longer has to carry the whole
+        #: reward. Keeping 0.9 under the new policy is not conservative, it is
+        #: mis-calibrated: on 2026-12-09 it refused every single signal, because
+        #: the market had already run past TP1 before the order could be placed.
+        #:
+        #: At the recent six-month TP1 rate of 88.5 % the break-even is 0.20R;
+        #: 0.4 is the pessimistic end of the same calculation.
         #:
         #: It is deliberately measured to the FINAL target. The first target is
         #: not an exit under this policy, so measuring to it would refuse trades

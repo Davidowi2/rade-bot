@@ -74,11 +74,12 @@ DESIRED: dict[str, str] = {
     "MIRROR_FILL_TIMEOUT_S": "300",
     "MIRROR_STOP_WAIT_S": "600",
     # The entry gate: refuse a fill whose reward to the FINAL target is less
-    # than 0.9x the risk from that fill. 0.9 is the break-even of the outcome
-    # distribution measured under the previous policy (0.322 / 0.363); it is
-    # kept under trail_to_target because that policy can only raise what a call
-    # that falls short is worth. 0 switches it off.
-    "MIRROR_MIN_ENTRY_R": "0.9",
+    # than 0.4x the risk from that fill. 0.4 is the break-even of the outcome
+    # distribution under trail_to_target (0.513 * r3 - 0.206 = 0 at r3 = 0.40,
+    # using the channel's measured 79.4 % TP1 reach rate). The old 0.9 belonged
+    # to hold_to_final, which returned 0R on every call that reached TP1 and
+    # pulled back. 0 switches it off.
+    "MIRROR_MIN_ENTRY_R": "0.4",
     # The exit policy. Hold in full and trail the stop onto each target:
     # breakeven at TP1, onto TP2 at TP2, remainder at the broker's TP3.
     #

@@ -1250,11 +1250,15 @@ def start_executor_if_configured(ledger: Any, log: Any = print) -> "ExecutorHand
             # 1R away, for as long as the spread stayed wide.
             stop_wait_s=float(os.getenv("MIRROR_STOP_WAIT_S", "600")),
             # The smallest reward:risk a new entry may have, measured from the
-            # price we would pay to the FINAL target. 0.9 is the break-even
-            # point of the measured outcome distribution under hold_to_final
-            # (32.2 % stop before TP1 / 36.3 % reach TP3 = 0.89). Set it to 0 to
-            # switch the gate off, which is a decision rather than a default.
-            min_entry_r=float(os.getenv("MIRROR_MIN_ENTRY_R", "0.9")),
+            # price we would pay to the FINAL target. 0.4 is the break-even
+            # point of the outcome distribution under trail_to_target: with the
+            # channel's 79.4 % TP1 reach rate and the conditional shape of the
+            # resolved shadow calls, expected value is 0.513 * r3 - 0.206, which
+            # is zero at r3 = 0.40. The old 0.9 belonged to hold_to_final, which
+            # paid nothing for a call that reached TP1 and pulled back. Set it
+            # to 0 to switch the gate off, which is a decision rather than a
+            # default.
+            min_entry_r=float(os.getenv("MIRROR_MIN_ENTRY_R", "0.4")),
             limits=RiskLimits.from_env(),
             duplicate_window_s=float(os.getenv("MIRROR_DUPLICATE_WINDOW_S", "900")),
             # The engine applies the same size rule to the order it is about to

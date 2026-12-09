@@ -17,11 +17,13 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from score_exit_policies import r_from, score  # noqa: E402
+from score_exit_policies import r_from, score, sweep_floor  # noqa: E402
 
 #: A short filled at 3780.8 with the channel's stop at 3790: 9.2 points of risk.
 FILL = 3780.8
@@ -92,3 +94,57 @@ def test_a_fill_past_the_first_target_is_scored_as_a_loss_not_a_win():
     assert result["tp_at_tp1"] < 0
     # Holding pays nothing rather than a loss, because the stop is at breakeven.
     assert result["hold_to_final"] == 0.0
+
+
+# ---------------------------------------------------------------------------
+# the entry-floor sweep
+# ---------------------------------------------------------------------------
+
+def _shadow(fill: float, leg: int, resolved: bool = True) -> dict:
+    """One shadow row as the store returns it, with the fields the sweep reads.
+
+    The risk is measured from *this* fill to the channel's stop, which is what
+    the shadow stores and what the gate uses - not the risk at the published
+    entry. A fill closer to the target carries a wider stop, and using the
+    original 9.2 points here would score a late fill as a fat winner.
+    """
+    return {"shadow": {
+        "side": "sell", "our_fill": fill, "risk_points": abs(fill - STOP),
+        "targets": TARGETS, "announced_leg": leg, "resolved": resolved,
+    }}
+
+
+def test_the_sweep_admits_a_call_exactly_at_the_floor(capsys):
+    """A floor admits what it is equal to. The gate uses ``>=`` and so must this."""
+    # A fill at 3775.0 leaves 10.00 to the final target against a 15.00 stop,
+    # because the stop is a level and the fill moved closer to it: r = 0.67.
+    at_floor = r_from(3775.0, TARGETS[-1], "sell", abs(3775.0 - STOP))
+    assert at_floor == pytest.approx(10 / 15)
+    sweep_floor([_shadow(3775.0, 3)], floors=(at_floor, at_floor + 0.01))
+    out = capsys.readouterr().out
+    rows = [line for line in out.splitlines() if line.strip().startswith(("0.", "-0."))]
+    assert rows, out
+    # The first floor admits it, the one just above does not.
+    assert rows[0].split()[1] == "1", out
+    assert rows[1].split()[1] == "0", out
+
+
+def test_the_sweep_excludes_unresolved_calls_rather_than_scoring_them(capsys):
+    """An unresolved call has no fill and no outcome; it is not a win or a loss."""
+    sweep_floor([_shadow(3775.0, 3), _shadow(3775.0, 0, resolved=False)],
+                floors=(0.0,))
+    out = capsys.readouterr().out
+    assert "1 resolved calls, 1 unresolved and excluded" in out, out
+
+
+def test_the_sweep_scores_a_call_past_tp1_as_flat_not_as_a_win(capsys):
+    """A fill beyond TP1 that only reaches TP1 is 0R under the trailing policy.
+
+    If this scored positive, lowering the entry floor would look free - which is
+    exactly the reading that would let the bot chase every call.
+    """
+    late = 3772.0               # past TP1 (3775) and TP2 (3770)
+    sweep_floor([_shadow(late, 1)], floors=(0.0,))
+    out = capsys.readouterr().out
+    line = [l for l in out.splitlines() if l.strip().startswith("0.0")][0]
+    assert "+0.000" in line, out

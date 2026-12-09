@@ -233,15 +233,18 @@ services:
         value: "600"
       # The smallest reward:risk a new entry may have, measured from the price
       # we would actually pay to the FINAL target, against the distance from
-      # that price to the stop. 0.9 is not a preference: under hold_to_final a
-      # call that reaches the first target but not the last ends at breakeven,
-      # so with 32.2 % stopping before TP1 and 36.3 % reaching TP3 the
-      # break-even ratio is 0.322 / 0.363 = 0.89. Below it the trade is priced
-      # to lose however good the call looked at its published entry. 0 disables
-      # the gate. The first target is never the reward side - it is not an exit
-      # under this policy.
+      # that price to the stop. 0.4 is arithmetic for trail_to_target: a call
+      # ends at -1R (never TP1), 0R (TP1 then breakeven), r2 (TP2) or r3
+      # (final). With the channel's measured 79.4 % TP1 reach rate and the
+      # conditional shape of the resolved shadow calls, expected value is
+      # 0.513 * r3 - 0.206, which is zero at r3 = 0.40. The previous 0.9 was
+      # the break-even of hold_to_final, which paid nothing for a call that
+      # reached TP1 and pulled back; under the trailing policy that is
+      # mis-calibrated and it refused every signal on 2026-12-09. 0 disables
+      # the gate. The first target is never the reward side - it is not an
+      # exit under this policy.
       - key: MIRROR_MIN_ENTRY_R
-        value: "0.9"
+        value: "0.4"
 
       # The trader's target-hit messages are management events. OFF for now:
       # the archive shows recaps posted at the same second as new signals, so

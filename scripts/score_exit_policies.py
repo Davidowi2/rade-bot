@@ -109,15 +109,67 @@ def load(days: int) -> list[dict]:
     return [row for row in rows if isinstance(row.get("shadow"), dict)]
 
 
+def sweep_floor(rows: list[dict], floors=(0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.1, 0.0)) -> None:
+    """What each entry floor would have admitted, and what it paid.
+
+    The floor is measured against the reward left to the FINAL target from the
+    price the copier would have paid - the same number the engine's gate uses.
+    Each admitted call is then scored under ``trail_to_target``, the configured
+    policy, so the table is the floor's cost and benefit under the policy that
+    actually runs.
+
+    A call the shadow never resolved has no fill and no outcome, so it cannot
+    be scored either way; it is excluded and counted, not silently treated as
+    a win or a loss.
+    """
+    scored: list[tuple[float, float]] = []   # (r to final at the fill, trail R)
+    unresolved = 0
+    for row in rows:
+        shadow = row["shadow"]
+        targets = [float(t) for t in shadow.get("targets") or []]
+        if not targets or not shadow.get("resolved"):
+            unresolved += 1
+            continue
+        side = str(shadow["side"])
+        fill = float(shadow["our_fill"])
+        risk = float(shadow["risk_points"])
+        rs = [r_from(fill, t, side, risk) for t in targets]
+        leg = min(int(shadow.get("announced_leg") or 0), len(rs))
+        scored.append((rs[-1], score(leg, rs, len(rs))["trail_to_target"]))
+
+    print(f"\nentry floor sweep ({len(scored)} resolved calls, "
+          f"{unresolved} unresolved and excluded)")
+    header = f"{'floor':>6}{'taken':>7}{'skip':>6}{'mean R':>9}{'med R':>8}{'total R':>9}{'wins':>7}"
+    print(header)
+    print("-" * len(header))
+    for floor in floors:
+        taken = [trail for r_final, trail in scored if r_final >= floor]
+        if not taken:
+            print(f"{floor:>6.1f}{0:>7d}{len(scored):>6d}      (nothing admitted)")
+            continue
+        print(f"{floor:>6.1f}{len(taken):>7d}{len(scored) - len(taken):>6d}"
+              f"{statistics.mean(taken):>+9.3f}{statistics.median(taken):>+8.3f}"
+              f"{sum(taken):>+9.2f}"
+              f"{sum(1 for v in taken if v > 0.02) / len(taken):>6.0%}")
+    print("\nThe floor is a break-even, not a preference: it belongs to the exit "
+          "policy, and it has to be re-derived whenever that policy changes.")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--days", type=int, default=30)
+    parser.add_argument("--sweep", action="store_true",
+                        help="also score what each entry floor would have admitted")
     args = parser.parse_args()
 
     rows = load(args.days)
     if not rows:
         print("no shadow rows in the window; nothing to score")
         return 1
+
+    if args.sweep:
+        sweep_floor(rows)
+        return 0
 
     scored: list[dict[str, float]] = []
     drifts: list[float] = []
