@@ -186,7 +186,12 @@ def test_the_brokers_take_profit_closes_the_final_leg(tmp_path):
     broker.bid, broker.ask = 3909.5, 3909.7
     engine.manage_trade(ManagedTrade.from_row(ledger.get_trade(trade_id)))
 
-    # Second pass: price reaches the final target (3900). For a short the ask
+    # Second pass: price reaches TP2, so the stop moves onto it. Nothing is
+    # closed - the configured policy takes no partials.
+    broker.bid, broker.ask = 3903.0, 3903.2
+    engine.manage_trade(ManagedTrade.from_row(ledger.get_trade(trade_id)))
+
+    # Third pass: price reaches the final target (3900). For a short the ask
     # is what counts.
     broker.bid, broker.ask = 3899.5, 3899.7
     outcome = engine.manage_trade(ManagedTrade.from_row(ledger.get_trade(trade_id)))

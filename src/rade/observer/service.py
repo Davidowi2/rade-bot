@@ -526,8 +526,9 @@ class MirrorService:
             "live_trading": executing,
             # The policy actually configured on the engine. This was hardcoded
             # as "tp_ladder", which is not a policy name the engine accepts -
-            # the confirmed policy is "hold_to_final". A status field that
-            # names a policy the bot is not running is worse than no field.
+            # the confirmed policy was "hold_to_final" and is now
+            # "trail_to_target". A status field that names a policy the bot is
+            # not running is worse than no field.
             "exit_policy": _configured_exit_policy(self.executor),
             # The two switches that decide what a target-hit message does.
             # They live in render.yaml as blueprint defaults, which an existing
@@ -1177,7 +1178,7 @@ def start_executor_if_configured(ledger: Any, log: Any = print) -> "ExecutorHand
         from rade.execution.engine import ExecutionEngine
         from rade.execution.gateway import tradelocker_gateway_from_env
         from rade.execution.guards import RiskLimits
-        from rade.execution.ladder import POLICY_HOLD_TO_FINAL
+        from rade.execution.ladder import POLICY_TRAIL_TO_TARGET
         from rade.observer.notify import notifier_from_env
 
         confirmed = _truthy(os.getenv("MIRROR_CONTRACT_UNITS_CONFIRMED"))
@@ -1261,7 +1262,7 @@ def start_executor_if_configured(ledger: Any, log: Any = print) -> "ExecutorHand
             # where an unconfigured size stops the executor from starting.
             fixed_lots=fixed_lots,
             max_trade_risk_usd=max_trade_risk_usd,
-            exit_policy=os.getenv("MIRROR_EXIT_POLICY", POLICY_HOLD_TO_FINAL),
+            exit_policy=os.getenv("MIRROR_EXIT_POLICY", POLICY_TRAIL_TO_TARGET),
             # Phase 2: the trader's target-hit messages are management events.
             # Fail-safe default: absence means OFF. The feature also needs
             # migrations 0008/0009 applied; the deployment sets this

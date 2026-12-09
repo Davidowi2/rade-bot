@@ -258,7 +258,19 @@ services:
       - key: MIRROR_SHADOW_ANNOUNCEMENTS
         value: "1"
       - key: MIRROR_EXIT_POLICY
-        value: "hold_to_final"
+        # Hold in full and trail the stop onto each target: breakeven at TP1,
+        # onto TP2 at TP2, remainder at the broker's TP3. No partial closes, so
+        # it is executable at the 0.02 lots this account trades.
+        #
+        # It replaced hold_to_final on 2026-12-09. Measured on the 34 calls the
+        # shadow observer resolved between 2026-11-27 and 2026-12-09, at the
+        # fill and the risk each would actually have had, hold_to_final returned
+        # a mean of +0.561R but a median of +0.018R - half the calls ended at
+        # the breakeven stop after having been in profit at TP1. This policy
+        # returns +0.677R mean and +0.469R median, with the share of profitable
+        # calls rising from 50% to 71% at the same 6% loss rate. Re-derive the
+        # table with scripts/score_exit_policies.py.
+        value: "trail_to_target"
       - key: MIRROR_ANNOUNCEMENT_TOLERANCE_PIPS
         value: "2"
       # Shadow measurement runs beside live copying, never instead of it. It
@@ -286,15 +298,29 @@ services:
       # rather than a filter that fires on noise.
       - key: MIRROR_MAX_SPREAD
         value: "1.0"
-      # Slippage is OFF. It compared the market to the published entry and
-      # refused the signal when the two had drifted apart - but the order is now
-      # sized from the price it will actually get, so a drifted entry produces a
-      # smaller position at the same dollar risk rather than a false risk
-      # figure. Keeping it meant refusing trades the budget could afford. The
-      # one case it caught, an entry past the first target, is refused directly
-      # by the pipeline's own rule. Set a positive value here to bring it back.
+      # Slippage, in price units, is OFF - and the reason once given for that
+      # was false. It claimed the order is sized from the price it will
+      # actually get, so a drifted entry produces a smaller position at the same
+      # dollar risk. Sizing is FIXED-LOT (MIRROR_FIXED_LOTS), so the position
+      # never shrinks and drift becomes risk one for one. The 2026-12-07 loss
+      # (RADE-2dfcba89) filled 9.21 points past a 4-point stop and lost $26.92
+      # on an $8 call. Points are the wrong unit on this instrument - a normal
+      # fill drifts 5-9 of them - so the ceiling that discriminates is the one
+      # below, measured as a share of the published stop.
       - key: MIRROR_MAX_SLIPPAGE          # price units; 0 = off
         value: "0"
+      # Drift as a multiple of the published stop distance. Across the fills on
+      # record the ratio is 0.02-0.94 for every trade except the 2026-12-07
+      # loss, which was 2.32. 1.0 means "the market may not have already moved
+      # further against us than the entire stop", i.e. risk at least doubled.
+      - key: MIRROR_MAX_SLIPPAGE_R
+        value: "1.0"
+      # A fixed daily loss ceiling in dollars, alongside the fraction. When both
+      # are set the higher floor wins, so this can only tighten the breaker.
+      # 1% of 100,000 is 1,000, which is not what "I can't risk it anymore"
+      # means; this is the number that actually binds.
+      - key: MIRROR_MAX_DAILY_LOSS_USD
+        value: "150"
       # The channel re-posts the same call as a second message with its own id,
       # and the id-based uniqueness constraint cannot see that they are one
       # idea. An identical text inside this window is copied once. 0 disables

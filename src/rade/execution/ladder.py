@@ -5,11 +5,35 @@ taking profit and moving the stop. It contains no broker calls and no I/O: it
 is arithmetic over numbers, so it can be tested exhaustively before any of it
 is trusted with an order.
 
-Two policies live here. Exactly one of them is the confirmed behaviour; the
-other is retained because tests exercise it directly and because a policy that
-takes profit in thirds may be wanted again later.
+Three policies live here. Exactly one of them is the configured behaviour; the
+others are retained because tests exercise them directly and because a policy
+that takes profit in thirds may be wanted again later.
 
-**``hold_to_final`` — the confirmed policy** (``docs/23`` §4):
+**``trail_to_target`` — the configured policy since 2026-12-09:**
+
+* **Two or more targets** — hold the whole position, and move the stop onto
+  each target as the price passes it. When the first target is passed the stop
+  goes to breakeven; when the second is passed the stop goes onto the second
+  target. The remainder closes at the final target, which is attached to the
+  order at the broker.
+* **One target** — close the whole position at that target.
+
+It is one stop move per intermediate target and **no partial closes**, which is
+the whole reason it exists: at 0.02 lots a third of the position rounds to
+zero, so any policy that closes a share of the position is unexecutable at the
+size this account trades. This one is executable at every size.
+
+Why it replaced ``hold_to_final``: measured on the 34 calls the shadow observer
+resolved between 2026-11-27 and 2026-12-09, at the fill and the risk each call
+would actually have had, ``hold_to_final`` returned a mean of +0.561R but a
+**median of +0.018R** — half the calls ended at the breakeven stop, having been
+in profit at the first target. Moving the stop onto the second target instead
+raises the mean to +0.677R, the median to +0.469R, and the share of profitable
+calls from 50% to 71% at the same 6% loss rate. See
+``scripts/score_exit_policies.py``, which re-derives the whole table from the
+live store.
+
+**``hold_to_final`` — the previous policy** (``docs/23`` §4):
 
 * **Two or more targets** — hold the whole position through the first target.
   When price passes it, move the stop to that first target. Nothing is closed
@@ -62,7 +86,11 @@ ACTION_BROKER_TARGET = "broker_target"
 
 LegAction = Literal["close", "stop_move", "broker_target"]
 
-#: The confirmed policy: hold through the first target, close at the last.
+#: The configured policy: hold in full, moving the stop onto each target as the
+#: price passes it. One stop move per intermediate target, no partial closes.
+POLICY_TRAIL_TO_TARGET = "trail_to_target"
+
+#: The previous policy: hold through the first target, close at the last.
 POLICY_HOLD_TO_FINAL = "hold_to_final"
 
 #: The earlier policy: take profit in thirds (or halves), moving the stop after
@@ -162,6 +190,16 @@ class ExitPlan:
                     level = f"{leg.stop_after_value:g}"
                 else:
                     level = "the stop it already carries"
+                if (leg.stop_after_kind == STOP_TARGET
+                        and leg.stop_after_value is not None
+                        and abs(float(leg.stop_after_value) - leg.target) <= 1e-9):
+                    # The stop lands ON the target it just passed. Saying "stop
+                    # to 3770 once price passes 3770" reads like a typo; it is
+                    # the point of the policy, so it is spelled out.
+                    parts.append(f"hold in full, and once price passes "
+                                 f"{leg.target:g} park the stop on it, locking "
+                                 f"that target in")
+                    continue
                 parts.append(f"hold in full, stop to {level} once price "
                              f"passes {leg.target:g}")
                 continue
@@ -205,6 +243,101 @@ def _fraction_for(index: int, count: int) -> float:
     if count == 2:
         return 0.5
     return 1.0
+
+
+def _trail_to_target_plan(*, side: str, entry: float, stop: float,
+                          used: list[float], ignored: tuple[float, ...],
+                          size: float, lot_step: float,
+                          min_lot: float) -> ExitPlan:
+    """Build the configured policy: hold in full, trail the stop onto each target.
+
+    Every intermediate target becomes a stop move and **nothing is closed**
+    until the final target, which the broker's attached take profit takes. The
+    stop goes to breakeven at the first target and onto the second target at
+    the second.
+
+    That last move is the repair for the fault this policy was written to fix.
+    ``hold_to_final`` moved the stop to breakeven at the first target and left
+    it there, so a call that reached the first target and then pulled back
+    ended at **zero**. On the resolved calls measured to 2026-12-09 the median
+    return was +0.018R: half the book was in profit at some point and finished
+    flat. Parking the stop on the second target means a call that gets that far
+    can no longer give the profit back - and if the price runs from the second
+    target straight to the third, the broker's target pays the third instead,
+    so the second target is a floor rather than a cap.
+
+    No leg here closes a quantity, so no leg can be blocked by the broker's lot
+    step. That is deliberate: at 0.02 lots a third of the position is 0.0067,
+    which rounds to zero, and the earlier ``ladder`` policy refuses to build at
+    all. A policy that cannot be executed at the size the account trades is not
+    a policy.
+    """
+    count = len(used)
+    final_target = float(used[-1])
+    total = round(float(size), 8)
+
+    if total + 1e-9 < min_lot:
+        raise LadderError(
+            f"the position of {size:g} lots is below the broker's minimum of "
+            f"{min_lot:g}; the exit could not be placed"
+        )
+
+    legs: list[ExitLeg] = []
+    if count == 1:
+        # Nothing to pass on the way to the only target, so no stop move is
+        # invented and the position simply closes there.
+        legs.append(ExitLeg(
+            label="tp1",
+            target=final_target,
+            fraction=1.0,
+            quantity=total,
+            managed=False,
+            action=ACTION_BROKER_TARGET,
+            stop_after_kind=STOP_NONE,
+            expected_remaining_after=0.0,
+        ))
+    else:
+        for index in range(count - 1):
+            if index == 0:
+                kind, value = STOP_BREAKEVEN, None
+            else:
+                # Onto the target just passed, so the profit it represents is
+                # locked rather than merely protected.
+                kind, value = STOP_TARGET, float(used[index])
+            legs.append(ExitLeg(
+                label=f"tp{index + 1}",
+                target=float(used[index]),
+                fraction=0.0,
+                quantity=0.0,
+                managed=False,
+                action=ACTION_STOP_MOVE,
+                stop_after_kind=kind,
+                stop_after_value=value,
+                expected_remaining_after=total,
+            ))
+        legs.append(ExitLeg(
+            label=f"tp{count}",
+            target=final_target,
+            fraction=1.0,
+            quantity=total,
+            managed=False,
+            action=ACTION_BROKER_TARGET,
+            stop_after_kind=STOP_NONE,
+            expected_remaining_after=0.0,
+        ))
+
+    return ExitPlan(
+        policy=POLICY_TRAIL_TO_TARGET,
+        side=side,
+        entry=float(entry),
+        initial_stop=float(stop),
+        final_target=final_target,
+        total_size=total,
+        lot_step=float(lot_step),
+        min_lot=float(min_lot),
+        legs=tuple(legs),
+        ignored_targets=ignored,
+    )
 
 
 def _hold_to_final_plan(*, side: str, entry: float, stop: float,
@@ -297,12 +430,12 @@ def _hold_to_final_plan(*, side: str, entry: float, stop: float,
 def build_exit_plan(*, side: str, entry: float, stop: float,
                     targets: list[float], size: float,
                     lot_step: float, min_lot: float,
-                    policy: str = POLICY_HOLD_TO_FINAL) -> ExitPlan:
+                    policy: str = POLICY_TRAIL_TO_TARGET) -> ExitPlan:
     """Build the exit plan for one trade, or raise :class:`LadderError`.
 
-    ``policy`` selects between the confirmed behaviour and the earlier
-    take-profit-in-thirds behaviour. The default is the confirmed one; the
-    earlier policy is only built when it is asked for by name.
+    ``policy`` selects between the configured behaviour and the earlier ones.
+    The default is the configured one; the earlier policies are only built when
+    asked for by name.
 
     The plan is built against the *original* size. At execution time the
     manager checks the live position against the plan before it closes
@@ -316,7 +449,7 @@ def build_exit_plan(*, side: str, entry: float, stop: float,
         raise LadderError(f"the broker's quantity step must be positive, got {lot_step!r}")
     if min_lot <= 0:
         raise LadderError(f"the broker's minimum quantity must be positive, got {min_lot!r}")
-    if policy not in {POLICY_HOLD_TO_FINAL, POLICY_LADDER}:
+    if policy not in {POLICY_TRAIL_TO_TARGET, POLICY_HOLD_TO_FINAL, POLICY_LADDER}:
         raise LadderError(f"unknown exit policy {policy!r}")
 
     # The geometry is validated here as well as in the pipeline, because this
@@ -354,6 +487,12 @@ def build_exit_plan(*, side: str, entry: float, stop: float,
 
     used = ordered[:MAX_LADDER_TARGETS]
     ignored = tuple(float(t) for t in ordered[MAX_LADDER_TARGETS:])
+
+    if policy == POLICY_TRAIL_TO_TARGET:
+        return _trail_to_target_plan(side=side, entry=entry, stop=stop, used=used,
+                                     ignored=ignored, size=float(size),
+                                     lot_step=float(lot_step),
+                                     min_lot=float(min_lot))
 
     if policy == POLICY_HOLD_TO_FINAL:
         return _hold_to_final_plan(side=side, entry=entry, stop=stop, used=used,

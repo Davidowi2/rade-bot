@@ -61,6 +61,7 @@ from rade.execution.ladder import (
     ACTION_STOP_MOVE,
     POLICY_HOLD_TO_FINAL,
     POLICY_LADDER,
+    POLICY_TRAIL_TO_TARGET,
     STOP_NONE,
     ExitLeg,
     ExitPlan,
@@ -377,7 +378,7 @@ class ExecutionEngine:
                  min_entry_r: float = 0.9,
                  limits: RiskLimits | None = None,
                  duplicate_window_s: float = 900.0,
-                 exit_policy: str = POLICY_HOLD_TO_FINAL,
+                 exit_policy: str = POLICY_TRAIL_TO_TARGET,
                  fixed_lots: float,
                  max_trade_risk_usd: float,
                  max_target_waits: int = 6,
@@ -404,12 +405,18 @@ class ExecutionEngine:
         #: we would actually pay to the final target, against the distance from
         #: that price to the stop. Below this the trade is priced to lose.
         #:
-        #: 0.9 is not a preference, it is arithmetic. Under ``hold_to_final`` a
-        #: call that reaches the first target but not the last ends at
-        #: breakeven, so the outcomes are +r (36.3 %), -1R (32.2 %) and 0R
-        #: (31.5 %). Break-even is therefore 0.322 / 0.363 = 0.89. Anything at
-        #: or above it is positive expectancy; anything below it is not, however
-        #: good the call looked at its published entry.
+        #: 0.9 is not a preference, it is arithmetic. Under the old
+        #: ``hold_to_final`` a call that reached the first target but not the
+        #: last ended at breakeven, so the outcomes were +r (36.3 %), -1R
+        #: (32.2 %) and 0R (31.5 %), and break-even was 0.322 / 0.363 = 0.89.
+        #:
+        #: It is kept at 0.89 now that the stop trails onto the second target,
+        #: because the new policy can only raise what a call that falls short is
+        #: worth - a call that reaches the second target now pays the second
+        #: target instead of nothing. The floor derived from the *old* outcome
+        #: distribution is therefore conservative under the new one, and
+        #: loosening an entry gate without measuring it is how the last change
+        #: went wrong.
         #:
         #: It is deliberately measured to the FINAL target. The first target is
         #: not an exit under this policy, so measuring to it would refuse trades
@@ -2383,9 +2390,10 @@ class ExecutionEngine:
         """
         reference = float(quote.ask) if trade.side == "sell" else float(quote.bid)
         # Nothing to rescue when the plan asked for breakeven itself, which is
-        # what `hold_to_final` does at the first target. The wording has to say
-        # so: "the level is behind our fill" about a level that *is* the fill
-        # is the kind of sentence that teaches an operator to stop reading.
+        # what every policy here does at the first target. The wording has to
+        # say so: "the level is behind our fill" about a level that *is* the
+        # fill is the kind of sentence that teaches an operator to stop
+        # reading.
         rescued = abs(float(refused_stop) - float(fill)) > 1e-9
         ok, reason = stop_move_is_risk_reducing(
             side=trade.side, old_stop=old_stop, new_stop=fill, price=reference)
