@@ -74,10 +74,21 @@ DESIRED: dict[str, str] = {
     "MIRROR_FILL_TIMEOUT_S": "300",
     "MIRROR_STOP_WAIT_S": "600",
     # The entry gate: refuse a fill whose reward to the FINAL target is less
-    # than 0.9x the risk from that fill. 0.9 is the break-even of the measured
-    # outcome distribution under hold_to_final (0.322 / 0.363). 0 switches it
-    # off; the default here is the on position.
+    # than 0.9x the risk from that fill. 0.9 is the break-even of the outcome
+    # distribution measured under the previous policy (0.322 / 0.363); it is
+    # kept under trail_to_target because that policy can only raise what a call
+    # that falls short is worth. 0 switches it off.
     "MIRROR_MIN_ENTRY_R": "0.9",
+    # The exit policy. Hold in full and trail the stop onto each target:
+    # breakeven at TP1, onto TP2 at TP2, remainder at the broker's TP3.
+    #
+    # It replaced hold_to_final on 2026-12-09, which left the stop at breakeven
+    # after TP1 and so returned 0R on every call that reached TP1 and pulled
+    # back. Over the 34 calls the shadow observer resolved to 2026-12-09:
+    # hold_to_final +0.561R mean / +0.018R median / 50% profitable, against
+    # trail_to_target +0.677R / +0.469R / 71%. Re-derive with
+    # scripts/score_exit_policies.py.
+    "MIRROR_EXIT_POLICY": "trail_to_target",
     # pre-trade risk controls
     "MIRROR_MAX_OPEN_POSITIONS": "1",
     "MIRROR_DAILY_LOSS_FRACTION": "0.01",
