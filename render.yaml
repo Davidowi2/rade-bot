@@ -261,19 +261,31 @@ services:
       - key: MIRROR_SHADOW_ANNOUNCEMENTS
         value: "1"
       - key: MIRROR_EXIT_POLICY
-        # Hold in full and trail the stop onto each target: breakeven at TP1,
-        # onto TP2 at TP2, remainder at the broker's TP3. No partial closes, so
-        # it is executable at the 0.02 lots this account trades.
+        # Hold in full and ratchet the stop behind the best price the trade has
+        # seen, so profit is locked as it accrues. One leg only - the final
+        # target, closed by the broker's attached take profit.
         #
-        # It replaced hold_to_final on 2026-12-09. Measured on the 34 calls the
-        # shadow observer resolved between 2026-11-27 and 2026-12-09, at the
-        # fill and the risk each would actually have had, hold_to_final returned
-        # a mean of +0.561R but a median of +0.018R - half the calls ended at
-        # the breakeven stop after having been in profit at TP1. This policy
-        # returns +0.677R mean and +0.469R median, with the share of profitable
-        # calls rising from 50% to 71% at the same 6% loss rate. Re-derive the
-        # table with scripts/score_exit_policies.py.
-        value: "trail_to_target"
+        # It replaced trail_to_target on 2026-12-12, which parked the stop at
+        # breakeven from TP1 until TP2 and so gave the whole gain back between
+        # them. Measured on the 46 calls the shadow observer resolved between
+        # 2026-11-27 and 2026-12-11, walked through the broker's own 1-minute
+        # bars:
+        #   no stop move at all  +0.220R mean  +0.368R median  61% wins  39% losses
+        #   bank at 0.3R         +0.119R       +0.323R         80%       20%
+        #   trail_profit         +0.100R       +0.205R         80%       20%
+        #   trail_to_target      +0.095R       +0.000R         28%       30%
+        # The old policy's median is exactly zero: more than half the book was
+        # in profit at some point and finished at breakeven. Re-derive with
+        # scripts/measure_trailing_stops.py.
+        value: "trail_profit"
+      # How far in profit, in R, before the stop starts ratcheting. Below it the
+      # stop the trade was given applies.
+      - key: MIRROR_TRAIL_ENGAGE_R
+        value: "0.3"
+      # How far behind the best price the stop sits, in R. 0.3 means a trade
+      # that reaches +0.73R keeps +0.43R when it turns round.
+      - key: MIRROR_TRAIL_DISTANCE_R
+        value: "0.3"
       - key: MIRROR_ANNOUNCEMENT_TOLERANCE_PIPS
         value: "2"
       # Shadow measurement runs beside live copying, never instead of it. It

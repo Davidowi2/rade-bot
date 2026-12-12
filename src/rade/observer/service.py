@@ -1178,7 +1178,7 @@ def start_executor_if_configured(ledger: Any, log: Any = print) -> "ExecutorHand
         from rade.execution.engine import ExecutionEngine
         from rade.execution.gateway import tradelocker_gateway_from_env
         from rade.execution.guards import RiskLimits
-        from rade.execution.ladder import POLICY_TRAIL_TO_TARGET
+        from rade.execution.ladder import POLICY_TRAIL_PROFIT
         from rade.observer.notify import notifier_from_env
 
         confirmed = _truthy(os.getenv("MIRROR_CONTRACT_UNITS_CONFIRMED"))
@@ -1250,14 +1250,11 @@ def start_executor_if_configured(ledger: Any, log: Any = print) -> "ExecutorHand
             # 1R away, for as long as the spread stayed wide.
             stop_wait_s=float(os.getenv("MIRROR_STOP_WAIT_S", "600")),
             # The smallest reward:risk a new entry may have, measured from the
-            # price we would pay to the FINAL target. 0.4 is the break-even
-            # point of the outcome distribution under trail_to_target: with the
-            # channel's 79.4 % TP1 reach rate and the conditional shape of the
-            # resolved shadow calls, expected value is 0.513 * r3 - 0.206, which
-            # is zero at r3 = 0.40. The old 0.9 belonged to hold_to_final, which
-            # paid nothing for a call that reached TP1 and pulled back. Set it
-            # to 0 to switch the gate off, which is a decision rather than a
-            # default.
+            # price we would pay to the FINAL target. 0.4 is the break-even of
+            # the measured distribution: 80 % of calls reach the first target,
+            # 20 % never do, and the ones that get there keep a median of about
+            # half the move under the trailing stop. Set it to 0 to switch the
+            # gate off, which is a decision rather than a default.
             min_entry_r=float(os.getenv("MIRROR_MIN_ENTRY_R", "0.4")),
             limits=RiskLimits.from_env(),
             duplicate_window_s=float(os.getenv("MIRROR_DUPLICATE_WINDOW_S", "900")),
@@ -1266,7 +1263,13 @@ def start_executor_if_configured(ledger: Any, log: Any = print) -> "ExecutorHand
             # where an unconfigured size stops the executor from starting.
             fixed_lots=fixed_lots,
             max_trade_risk_usd=max_trade_risk_usd,
-            exit_policy=os.getenv("MIRROR_EXIT_POLICY", POLICY_TRAIL_TO_TARGET),
+            exit_policy=os.getenv("MIRROR_EXIT_POLICY", POLICY_TRAIL_PROFIT),
+            # The trailing stop. 0.3R in profit is where it starts; the stop
+            # then sits 0.3R behind the best price. Measured, not preferred -
+            # scripts/measure_trailing_stops.py re-derives both numbers from
+            # the broker's bars under three intrabar path assumptions.
+            trail_engage_r=float(os.getenv("MIRROR_TRAIL_ENGAGE_R", "0.3")),
+            trail_distance_r=float(os.getenv("MIRROR_TRAIL_DISTANCE_R", "0.3")),
             # Phase 2: the trader's target-hit messages are management events.
             # Fail-safe default: absence means OFF. The feature also needs
             # migrations 0008/0009 applied; the deployment sets this

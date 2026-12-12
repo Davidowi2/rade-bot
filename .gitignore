@@ -50,3 +50,6 @@ desktop.ini
 .relogin_state.json
 .relogin_session.txt
 relogin_session*
+
+# Measurement caches and scratch files
+tmp_*.json

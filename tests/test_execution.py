@@ -56,6 +56,8 @@ from rade.execution.gateway import TradeLockerGateway, assert_demo_environment, 
 from rade.execution.guards import RiskLimits, utc_day
 from rade.execution.ladder import (
     POLICY_HOLD_TO_FINAL,
+    POLICY_TRAIL_PROFIT,
+    POLICY_TRAIL_TO_TARGET,
     LadderError,
     build_exit_plan,
     round_down_to_step,
@@ -351,7 +353,20 @@ class FakeBroker:
         index = self.position_book.index(position)
         self.position_book[index] = replace(position, **changes)
 
-def engine_for(tmp_path, broker=None, *, notifier=None, exit_policy=None, **kwargs):
+#: The policy these tests are written against. They pin the target-ladder
+#: machinery - a stop move per target, the pending-move retry, the deferred
+#: refusal - which belongs to ``trail_to_target`` and ``hold_to_final``. Both
+#: are still built by ``build_exit_plan`` and still selectable, so the tests
+#: keep their subject instead of following the shipped default.
+#:
+#: The shipped default (``trail_profit``) has its own module,
+#: ``tests/test_trail_profit.py``, and one test at the bottom of this file
+#: pins the default itself.
+LADDER_POLICY = "trail_to_target"
+
+
+def engine_for(tmp_path, broker=None, *, notifier=None, exit_policy=LADDER_POLICY,
+               **kwargs):
     ledger = SQLiteIntentLedger(tmp_path / "exec.sqlite")
     broker = broker or FakeBroker()
     extra = {} if exit_policy is None else {"exit_policy": exit_policy}
@@ -404,17 +419,19 @@ def test_the_reported_room_uses_the_stored_peak_once_there_is_one(tmp_path):
 # the ladder policy
 # ---------------------------------------------------------------------------
 
-def test_the_configured_policy_trails_the_stop_onto_each_target():
+def test_trail_to_target_trails_the_stop_onto_each_target():
     """No partial at any target: one stop move per target, one exit.
 
-    This is the default. It replaced ``hold_to_final`` because that policy left
-    the stop at breakeven after the first target, so a call that got to TP1 and
-    pulled back finished at zero - a median of +0.018R over the 34 resolved
-    calls measured to 2026-12-09, against +0.469R for trailing onto TP2.
+    Retained, not shipped. It replaced ``hold_to_final`` because that policy
+    left the stop at breakeven after the first target, so a call that got to
+    TP1 and pulled back finished at zero. It was itself replaced on 2026-12-12
+    by ``trail_profit`` for the same reason one step later: between TP1 and TP2
+    it still sat at breakeven and still gave the gain back.
     """
     plan = build_exit_plan(side="buy", entry=3900, stop=3890,
                            targets=[3910, 3920, 3930], size=0.03,
-                           lot_step=0.01, min_lot=0.01)
+                           lot_step=0.01, min_lot=0.01,
+                           policy=POLICY_TRAIL_TO_TARGET)
     assert plan.policy == "trail_to_target"
     assert plan.final_target == 3930
     assert [leg.label for leg in plan.legs] == ["tp1", "tp2", "tp3"]
@@ -444,11 +461,12 @@ def test_the_configured_policy_trails_the_stop_onto_each_target():
     # 0.02 lots this account trades.
     assert [leg.expected_remaining_after for leg in plan.legs] == [0.03, 0.03, 0.0]
 
-def test_the_configured_policy_is_executable_at_the_size_the_account_trades():
+def test_trail_to_target_is_executable_at_the_size_the_account_trades():
     """0.02 lots cannot be split three ways, and this policy never needs to be."""
     plan = build_exit_plan(side="sell", entry=3781, stop=3790,
                            targets=[3775, 3770, 3765], size=0.02,
-                           lot_step=0.01, min_lot=0.01)
+                           lot_step=0.01, min_lot=0.01,
+                           policy=POLICY_TRAIL_TO_TARGET)
     assert [leg.action for leg in plan.legs] == ["stop_move", "stop_move",
                                                  "broker_target"]
     assert all(leg.quantity == 0.0 for leg in plan.legs[:2])
@@ -469,10 +487,11 @@ def test_hold_to_final_is_still_buildable_and_still_holds_in_full():
     assert plan.legs[0].stop_after_kind == "breakeven"
     assert all(leg.label != "tp2" for leg in plan.legs)
 
-def test_the_confirmed_policy_with_two_targets_moves_at_tp1_and_closes_at_tp2():
+def test_trail_to_target_with_two_targets_moves_at_tp1_and_closes_at_tp2():
     plan = build_exit_plan(side="buy", entry=3900, stop=3890,
                            targets=[3910, 3920], size=0.03,
-                           lot_step=0.01, min_lot=0.01)
+                           lot_step=0.01, min_lot=0.01,
+                           policy=POLICY_TRAIL_TO_TARGET)
     assert plan.final_target == 3920
     assert [leg.label for leg in plan.legs] == ["tp1", "tp2"]
     assert [leg.action for leg in plan.legs] == ["stop_move", "broker_target"]

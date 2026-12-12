@@ -5,11 +5,20 @@ taking profit and moving the stop. It contains no broker calls and no I/O: it
 is arithmetic over numbers, so it can be tested exhaustively before any of it
 is trusted with an order.
 
-Three policies live here. Exactly one of them is the configured behaviour; the
+Four policies live here. Exactly one of them is the configured behaviour; the
 others are retained because tests exercise them directly and because a policy
 that takes profit in thirds may be wanted again later.
 
-**``trail_to_target`` — the configured policy since 2026-12-09:**
+**``trail_profit`` — the configured policy since 2026-12-12:**
+
+* One leg only: the final target, closed by the broker's attached take profit.
+* The stop is ratcheted by the manager to a fixed distance behind the best
+  price the trade has seen, once the trade is a set distance in profit. Profit
+  is locked as it accrues instead of being given back between targets.
+* No partial closes, so it is executable at 0.02 lots, where a third of the
+  position rounds to zero.
+
+**``trail_to_target`` — the previous policy (2026-12-09 to 2026-12-12):**
 
 * **Two or more targets** — hold the whole position, and move the stop onto
   each target as the price passes it. When the first target is passed the stop
@@ -86,7 +95,12 @@ ACTION_BROKER_TARGET = "broker_target"
 
 LegAction = Literal["close", "stop_move", "broker_target"]
 
-#: The configured policy: hold in full, moving the stop onto each target as the
+#: The configured policy: hold in full and ratchet the stop behind the best
+#: price the trade has seen, so profit is locked as it accrues. No partial
+#: closes, and no stop parked on a target.
+POLICY_TRAIL_PROFIT = "trail_profit"
+
+#: The previous policy: hold in full, moving the stop onto each target as the
 #: price passes it. One stop move per intermediate target, no partial closes.
 POLICY_TRAIL_TO_TARGET = "trail_to_target"
 
@@ -340,6 +354,72 @@ def _trail_to_target_plan(*, side: str, entry: float, stop: float,
     )
 
 
+def _trail_profit_plan(*, side: str, entry: float, stop: float,
+                       used: list[float], ignored: tuple[float, ...],
+                       size: float, lot_step: float,
+                       min_lot: float) -> ExitPlan:
+    """Build the configured policy: hold in full, ratchet the stop behind price.
+
+    The plan has exactly one leg - the final target, closed by the broker's own
+    attached take profit - because the stop is not moved by a target ladder. It
+    is moved by the manager on every pass, to a fixed distance behind the best
+    price the trade has seen. That is a property of the price path, not of
+    which target printed, so it cannot be expressed as a leg.
+
+    Why the ladder was replaced. ``trail_to_target`` moved the stop to
+    breakeven when the first target printed and left it there until the second.
+    On this channel the first target sits a median 0.67R from the fill, so the
+    stop sat at zero while the trade ran, and every pullback between the first
+    and second targets handed the whole gain back. Measured on the 46 calls the
+    shadow observer resolved between 2026-11-27 and 2026-12-11, walked through
+    the broker's own 1-minute bars:
+
+        policy                    mean R   median R   wins   losses
+        no stop move at all       +0.220     +0.368    61%      39%
+        bank at 0.3R              +0.119     +0.323    80%      20%
+        trail_profit (this)       +0.100     +0.205    80%      20%
+        trail_to_target (old)     +0.095     +0.000    28%      30%
+
+    The old policy's median is exactly zero: more than half the book was in
+    profit at some point and finished at breakeven. The trail keeps the win
+    rate at 80% while still letting a trade that runs to the final target keep
+    most of it - the stop is always behind the price, never in front of it.
+
+    ``scripts/measure_trailing_stops.py`` re-derives that table from the
+    broker's bars and scores it under three different intrabar path
+    assumptions, because a 1-minute bar cannot say which came first inside it.
+    """
+    total = round(float(size), 8)
+    if total + 1e-9 < min_lot:
+        raise LadderError(
+            f"the position of {size:g} lots is below the broker's minimum of "
+            f"{min_lot:g}; the exit could not be placed"
+        )
+
+    final_target = float(used[-1])
+    return ExitPlan(
+        policy=POLICY_TRAIL_PROFIT,
+        side=side,
+        entry=float(entry),
+        initial_stop=float(stop),
+        final_target=final_target,
+        total_size=total,
+        lot_step=float(lot_step),
+        min_lot=float(min_lot),
+        legs=(ExitLeg(
+            label="final",
+            target=final_target,
+            fraction=1.0,
+            quantity=total,
+            managed=False,
+            action=ACTION_BROKER_TARGET,
+            stop_after_kind=STOP_NONE,
+            expected_remaining_after=0.0,
+        ),),
+        ignored_targets=ignored,
+    )
+
+
 def _hold_to_final_plan(*, side: str, entry: float, stop: float,
                         used: list[float], ignored: tuple[float, ...],
                         size: float, lot_step: float,
@@ -430,7 +510,7 @@ def _hold_to_final_plan(*, side: str, entry: float, stop: float,
 def build_exit_plan(*, side: str, entry: float, stop: float,
                     targets: list[float], size: float,
                     lot_step: float, min_lot: float,
-                    policy: str = POLICY_TRAIL_TO_TARGET) -> ExitPlan:
+                    policy: str = POLICY_TRAIL_PROFIT) -> ExitPlan:
     """Build the exit plan for one trade, or raise :class:`LadderError`.
 
     ``policy`` selects between the configured behaviour and the earlier ones.
@@ -449,7 +529,8 @@ def build_exit_plan(*, side: str, entry: float, stop: float,
         raise LadderError(f"the broker's quantity step must be positive, got {lot_step!r}")
     if min_lot <= 0:
         raise LadderError(f"the broker's minimum quantity must be positive, got {min_lot!r}")
-    if policy not in {POLICY_TRAIL_TO_TARGET, POLICY_HOLD_TO_FINAL, POLICY_LADDER}:
+    if policy not in {POLICY_TRAIL_PROFIT, POLICY_TRAIL_TO_TARGET,
+                      POLICY_HOLD_TO_FINAL, POLICY_LADDER}:
         raise LadderError(f"unknown exit policy {policy!r}")
 
     # The geometry is validated here as well as in the pipeline, because this
@@ -487,6 +568,12 @@ def build_exit_plan(*, side: str, entry: float, stop: float,
 
     used = ordered[:MAX_LADDER_TARGETS]
     ignored = tuple(float(t) for t in ordered[MAX_LADDER_TARGETS:])
+
+    if policy == POLICY_TRAIL_PROFIT:
+        return _trail_profit_plan(side=side, entry=entry, stop=stop, used=used,
+                                  ignored=ignored, size=float(size),
+                                  lot_step=float(lot_step),
+                                  min_lot=float(min_lot))
 
     if policy == POLICY_TRAIL_TO_TARGET:
         return _trail_to_target_plan(side=side, entry=entry, stop=stop, used=used,

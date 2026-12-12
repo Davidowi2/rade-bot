@@ -80,16 +80,19 @@ DESIRED: dict[str, str] = {
     # to hold_to_final, which returned 0R on every call that reached TP1 and
     # pulled back. 0 switches it off.
     "MIRROR_MIN_ENTRY_R": "0.4",
-    # The exit policy. Hold in full and trail the stop onto each target:
-    # breakeven at TP1, onto TP2 at TP2, remainder at the broker's TP3.
+    # The exit policy. Hold in full and ratchet the stop behind the best price
+    # the trade has seen. One leg only - the final target, closed by the
+    # broker's attached take profit.
     #
-    # It replaced hold_to_final on 2026-12-09, which left the stop at breakeven
-    # after TP1 and so returned 0R on every call that reached TP1 and pulled
-    # back. Over the 34 calls the shadow observer resolved to 2026-12-09:
-    # hold_to_final +0.561R mean / +0.018R median / 50% profitable, against
-    # trail_to_target +0.677R / +0.469R / 71%. Re-derive with
-    # scripts/score_exit_policies.py.
-    "MIRROR_EXIT_POLICY": "trail_to_target",
+    # It replaced trail_to_target on 2026-12-12, which parked the stop at
+    # breakeven from TP1 until TP2 and gave the whole gain back between them.
+    # Over the 46 calls the shadow observer resolved to 2026-12-11, walked
+    # through the broker's bars: trail_profit +0.100R mean / +0.205R median /
+    # 80% profitable, against trail_to_target +0.095R / +0.000R / 28%.
+    # Re-derive with scripts/measure_trailing_stops.py.
+    "MIRROR_EXIT_POLICY": "trail_profit",
+    "MIRROR_TRAIL_ENGAGE_R": "0.3",
+    "MIRROR_TRAIL_DISTANCE_R": "0.3",
     # pre-trade risk controls
     "MIRROR_MAX_OPEN_POSITIONS": "1",
     "MIRROR_DAILY_LOSS_FRACTION": "0.01",

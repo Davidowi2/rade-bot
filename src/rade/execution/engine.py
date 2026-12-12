@@ -61,6 +61,7 @@ from rade.execution.ladder import (
     ACTION_STOP_MOVE,
     POLICY_HOLD_TO_FINAL,
     POLICY_LADDER,
+    POLICY_TRAIL_PROFIT,
     POLICY_TRAIL_TO_TARGET,
     STOP_NONE,
     ExitLeg,
@@ -222,6 +223,11 @@ class ManagedTrade:
     fill_price: float | None = None
     management_stopped: bool = False
     note: str = ""
+    #: The best price this trade has seen since the fill, in the direction of
+    #: the trade. This is what the trailing stop is measured from. It is
+    #: persisted with the plan so a restart does not forget the high-water mark
+    #: and quietly loosen the stop.
+    best_price: float | None = None
     #: The hash of the message text this trade came from. Two message ids can
     #: carry identical text, and the hash is what makes that visible.
     text_sha256: str = ""
@@ -248,6 +254,10 @@ class ManagedTrade:
                 "ignored_targets": list(self.plan.ignored_targets),
                 "lot_step": self.plan.lot_step,
                 "min_lot": self.plan.min_lot,
+                # Not part of the plan's shape, but this is the only JSON blob
+                # the trade carries, and the trailing stop needs the
+                # high-water mark to survive a restart.
+                "best_price": self.best_price,
                 "legs": [
                     {
                         "label": leg.label,
@@ -339,6 +349,8 @@ class ManagedTrade:
                             if row.get("fill_price") is not None else None),
                 management_stopped=bool(row.get("management_stopped")),
                 note=str(row.get("note", "") or ""),
+                best_price=(float(plan_blob["best_price"])
+                            if plan_blob.get("best_price") is not None else None),
                 text_sha256=str(row.get("text_sha256", "") or ""),
             )
         except (KeyError, TypeError, ValueError, json.JSONDecodeError):
@@ -378,7 +390,9 @@ class ExecutionEngine:
                  min_entry_r: float = 0.4,
                  limits: RiskLimits | None = None,
                  duplicate_window_s: float = 900.0,
-                 exit_policy: str = POLICY_TRAIL_TO_TARGET,
+                 exit_policy: str = POLICY_TRAIL_PROFIT,
+                 trail_engage_r: float = 0.3,
+                 trail_distance_r: float = 0.3,
                  fixed_lots: float,
                  max_trade_risk_usd: float,
                  max_target_waits: int = 6,
@@ -455,6 +469,18 @@ class ExecutionEngine:
         #: holds the position through the intermediate targets; the earlier
         #: one takes profit in thirds and is only used when named.
         self.exit_policy = str(exit_policy)
+        #: How far in profit a trade must be, in R, before the stop starts
+        #: ratcheting. Below it the stop it was given applies, so the trade can
+        #: still lose what it was always going to lose. 0.3 is where the
+        #: measurement puts the knee: tightening earlier clips trades that
+        #: merely wobble, later and the giveback is already large.
+        self.trail_engage_r = max(0.0, float(trail_engage_r))
+        #: How far behind the best price the stop sits, in R. 0.3 means a trade
+        #: that reaches +0.73R keeps +0.43R when it turns round. The two
+        #: numbers are measured, not preferred: see
+        #: ``scripts/measure_trailing_stops.py`` and the table in
+        #: ``ladder._trail_profit_plan``.
+        self.trail_distance_r = max(0.0, float(trail_distance_r))
         #: The size rule. Both numbers are required, and neither has a default.
         #:
         #: They used to be optional, with ``None`` meaning "fall back to
@@ -2059,6 +2085,16 @@ class ExecutionEngine:
             return {"stop_moved": True, "trade_id": trade.trade_id,
                     "stop_retried": pending.label}
 
+        # The trailing stop runs before the target ladder, because it is not
+        # part of it: the plan has one leg (the final target) and the stop is
+        # moved by how far the price has travelled, not by which target
+        # printed. Doing it first means a trade that has already given back
+        # its profit is protected on this pass rather than after a check that
+        # only asks whether the final target has been reached.
+        trailed = self._trail_if_due(trade, position, quote)
+        if trailed is not None:
+            return trailed
+
         leg = self._next_leg(trade)
         if leg is None:
             return self._finish(trade, reason="the ladder has no further steps")
@@ -2211,6 +2247,115 @@ class ExecutionEngine:
         stop_result = self._apply_stop(trade, leg, after, quote)
         return {"partial": True, "trade_id": trade.trade_id,
                 "closed_qty": closed_qty, **stop_result}
+
+    def _trail_if_due(self, trade: ManagedTrade, position: BrokerPosition,
+                      quote) -> dict | None:
+        """Ratchet the stop behind the best price, if the policy calls for it.
+
+        Returns ``None`` when nothing moved, so the caller falls through to the
+        target ladder. That is the common case: the stop only moves when the
+        price makes a new extreme.
+
+        The stop is placed a fixed distance behind the *best* price the trade
+        has seen, not behind the current price. That is the difference between
+        protecting a gain and chasing a loss: a stop that follows the current
+        price falls with it, and this one does not.
+
+        Nothing is moved until the trade is a set distance in profit. Before
+        that the stop it was given applies, because a trade that has not yet
+        earned anything has nothing to protect and tightening early only
+        converts a wobble into a scratch.
+        """
+        if trade.plan.policy != POLICY_TRAIL_PROFIT:
+            return None
+        distance_r = float(self.trail_distance_r)
+        if distance_r <= 0:
+            return None
+
+        fill = float(trade.fill_price or position.avg_price or 0.0)
+        if fill <= 0:
+            return None
+        risk = abs(fill - float(trade.stop))
+        if risk <= 0:
+            return None
+
+        buy = trade.side == "buy"
+        # The price that would actually close the position: the bid for a
+        # long, the ask for a short.
+        price = float(quote.bid) if buy else float(quote.ask)
+
+        best = trade.best_price
+        if best is None:
+            best = fill
+        if (price > best) if buy else (price < best):
+            best = price
+        if trade.best_price is None or abs(float(trade.best_price) - best) > 1e-9:
+            trade.best_price = best
+            self._save(trade)
+
+        achieved = (best - fill) if buy else (fill - best)
+        if achieved < float(self.trail_engage_r) * risk:
+            return None
+
+        new_stop = ((best - distance_r * risk) if buy
+                    else (best + distance_r * risk))
+        old_stop = trade.current_stop
+        if old_stop is not None:
+            tighter = (new_stop > old_stop + 1e-9) if buy else (new_stop < old_stop - 1e-9)
+            if not tighter:
+                return None
+
+        ok, reason = stop_move_is_risk_reducing(
+            side=trade.side, old_stop=old_stop, new_stop=new_stop, price=price)
+        if not ok:
+            # The price moved while this pass was running, so the level is
+            # momentarily on the wrong side of it. The stop that is already
+            # attached still protects the position, and the next pass tries
+            # again - this is not a reason to stop managing the trade.
+            self.log(f"the trailing stop for {trade.trade_id} is deferred: {reason}")
+            return None
+
+        try:
+            applied = self.broker.modify_position(
+                position_id=position.id, stop_loss=new_stop,
+                take_profit=self._final_target_of(trade))
+        except BrokerError as exc:
+            self.log(f"the trailing stop for {trade.trade_id} was not sent: {exc}")
+            return None
+        if not applied:
+            confirmed, observation = self._verify_stop(trade, position, new_stop)
+            if not confirmed:
+                # A refusal is not proof either way, and the level that is
+                # attached still protects the position. Recorded and retried
+                # rather than escalated: a trailing stop is refused routinely
+                # when the price is moving fast, and that is not a fault.
+                self.log(f"the trailing stop for {trade.trade_id} to {new_stop:g} "
+                         f"is not carried: {observation}")
+                return None
+
+        trade.current_stop = new_stop
+        locked = ((new_stop - fill) if buy else (fill - new_stop)) / risk
+        self._transition(
+            trade, "trail", "stop_updated",
+            f"the stop ratcheted to {new_stop:g} after the best price reached "
+            f"{best:g}; {locked:.2f}R of the move is now locked in",
+            payload={"stop": new_stop, "previous_stop": old_stop,
+                     "best_price": best, "locked_r": locked})
+        self._save(trade)
+
+        # One message per half-R of locked profit. The stop can move a dozen
+        # times inside a single R, and narrating each one would train the
+        # operator to stop reading the alerts.
+        band = int(locked * 2)
+        if old_stop is None or abs(new_stop - old_stop) >= 0.5 * risk:
+            self._notify(
+                trade.trade_id, f"trail:{band}",
+                f"[STOP TRAILED] {trade.symbol} {trade.side.upper()} {trade.size:g} "
+                f"lot. Best price {best:g}, stop moved to {new_stop:g}: "
+                f"{locked:.2f}R is locked in. Still open, final target "
+                f"{trade.plan.final_target:g} unchanged.")
+        return {"stop_moved": True, "trade_id": trade.trade_id, "trail": True,
+                "stop": new_stop, "locked_r": locked}
 
     def _apply_stop(self, trade: ManagedTrade, leg: ExitLeg,
                     position: BrokerPosition, quote, *, notify: bool = True) -> dict:
