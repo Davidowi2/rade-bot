@@ -246,16 +246,21 @@ services:
       - key: MIRROR_MIN_ENTRY_R
         value: "0.4"
 
-      # The trader's target-hit messages are management events. OFF for now:
-      # the archive shows recaps posted at the same second as new signals, so
-      # announcement-driven closes wait until shadow mode proves the
-      # announcements are real-time. Enabling this also switches the
-      # exit_announcement status on, which requires Supabase migrations 0008
-      # AND 0009 to be applied first - without 0008 the listener cursor wedges
-      # on the first target-hit message. Rollout: apply both migrations, set
-      # MIRROR_COPY_EXITS=1 here (or in the dashboard), then restart.
+      # The trader's target-hit messages are management events. ON since
+      # 2026-12-12, after the announcement path was rewritten.
+      #
+      # What it does now: a matched announcement feeds the level it names to
+      # the trailing stop as a best price seen, and the stop moves behind it.
+      # It closes nothing. The old behaviour - close a third at the announced
+      # target - could not run at 0.02 lots (a third is 0.0067, the step is
+      # 0.01), the ladder refused to build, and the refusal stopped management
+      # of the trade for review on every announcement.
+      #
+      # It still needs Supabase migrations 0008 and 0009: without 0008 the
+      # exit_announcement status is rejected and the listener cursor wedges on
+      # the first target-hit message. Both applied 2026-11-27.
       - key: MIRROR_COPY_EXITS
-        value: "0"
+        value: "1"
       # Shadow may classify and measure announcements while live closes stay
       # OFF. Requires migrations 0008 + 0009 (both applied 2026-11-27).
       - key: MIRROR_SHADOW_ANNOUNCEMENTS
