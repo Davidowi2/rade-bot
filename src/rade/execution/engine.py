@@ -57,10 +57,8 @@ from rade.execution.guards import (
 )
 from rade.execution.ladder import (
     ACTION_BROKER_TARGET,
-    ACTION_CLOSE,
     ACTION_STOP_MOVE,
     POLICY_HOLD_TO_FINAL,
-    POLICY_LADDER,
     POLICY_TRAIL_PROFIT,
     POLICY_TRAIL_TO_TARGET,
     STOP_NONE,
@@ -1407,6 +1405,30 @@ class ExecutionEngine:
         measured from the trader's published entry to the target he says has
         hit. The archive matched 170 of 187 announcements that way, so an
         ambiguous or unknown value is refused rather than guessed.
+
+        **What it does now, and what it used to do.** It used to close a third
+        of the position, copying the trader's own partial exit onto a ladder
+        rebuilt from his published geometry. That cannot work at the size this
+        account trades: a third of 0.02 lots is 0.0067, the broker's step is
+        0.01, and ``build_exit_plan`` refused to build rather than round the
+        close to nothing. The refusal was caught, turned into ``None``, and
+        treated as "the ladder does not match" - so every announcement stopped
+        management of the trade and asked a human to look. The order it could
+        not send was the reason it froze.
+
+        It also fought the configured policy. ``trail_profit`` holds the
+        position in full and ratchets the stop behind the best price; closing
+        a third at the first target gives away the rest of the move and leaves
+        the stop parked at breakeven, which is the combination that measured a
+        median of +0.000R on 46 resolved calls.
+
+        So the announcement is now read as what it is: **evidence that a level
+        printed**, from the only party who was watching when it did. The level
+        is fed to the trailing stop as a best price seen, and the stop moves
+        behind it. That is executable at any position size, it never freezes a
+        trade, and it locks more than a third-close did: at the median first
+        target, 0.67R from the fill, the stop lands 0.37R in profit while the
+        position stays open for the rest of the call.
         """
         if not self.copy_exits:
             return {"executed": False, "reason": "exit copying is disabled"}
@@ -1438,70 +1460,25 @@ class ExecutionEngine:
             if unusable is not None:
                 return {"error": True, "trade_id": trade.trade_id, "reason": unusable}
 
-            plan = self._announcement_plan(trade)
-            if plan is None:
-                return self._stop_management(
-                    trade,
-                    "the announced exit could not be matched to this trade's "
-                    "target ladder; automatic management stops for review")
-            trade.plan = plan
-            legs_done = self._legs_done_for_quantity(plan, float(position.qty))
-            if legs_done < 0:
-                return self._stop_management(
-                    trade,
-                    f"the position holds {position.qty:g} lots, which matches no "
-                    "step of the announced exit ladder; automatic management stops")
-            trade.legs_done = legs_done
-
             last = max(legs)
-            if last > len(plan.legs):
+            ordered = self._ordered_targets(trade)
+            if last > len(ordered):
                 return {"executed": False, "trade_id": trade.trade_id,
                         "reason": f"the announcement names TP{last}, but this trade "
-                                  f"has only {len(plan.legs)} target(s)"}
+                                  f"has only {len(ordered)} target(s)"}
+            level = float(ordered[last - 1])
+
             self._transition(
                 trade, f"tp{last}", "announcement_matched",
-                f"the trader announced TP{last} at {pips:g} pips; this trade's "
-                f"TP{last} is {self._target_pips(trade, last):g} pips from his "
+                f"the trader announced TP{last} at {pips:g} pips; the level is "
+                f"{level:g}, {self._target_pips(trade, last):g} pips from his "
                 "published entry",
-                payload={"legs": legs, "announced_pips": pips,
+                payload={"legs": legs, "announced_pips": pips, "level": level,
                          "message_id": message.message_id})
             self._save(trade)
 
-            closed: list[str] = []
-            # Catch up on any earlier legs the channel announced while we were
-            # not watching. The final leg is the attached broker target and is
-            # never sent as a manager close.
-            while (trade.legs_done < last
-                   and plan.legs[trade.legs_done].action == ACTION_CLOSE):
-                leg = plan.legs[trade.legs_done]
-                outcome = self._close_announced_leg(
-                    trade, leg, position, quote, pips, message)
-                if not outcome.get("ok"):
-                    return outcome
-                closed.append(leg.label)
-                trade = outcome.get("trade") or trade
-                position = outcome.get("position") or position
-                if trade.management_stopped or position is None:
-                    break
-
-            # The final leg is closed by the broker's attached target. The
-            # announcement proves the price got there; it does not license a
-            # second market close racing the broker's own order.
-            if last == len(plan.legs) and plan.legs[-1].action == ACTION_BROKER_TARGET:
-                leg = plan.legs[-1]
-                self._transition(
-                    trade, leg.label, "target_reached",
-                    f"the trader announced TP{last} at {pips:g} pips; the broker's "
-                    "attached take profit closes the remainder")
-                self._save(trade)
-                self._notify(trade.trade_id, f"exit:{leg.label}",
-                             f"[EXIT COPIED] {trade.symbol} TP{last} was announced at "
-                             f"{pips:g} pips. The attached broker target closes the "
-                             "remainder; the manager sends no second close.")
-            self._save(trade)
-            return {"executed": True, "trade_id": trade.trade_id,
-                    "matched_pips": pips, "closed_legs": closed,
-                    "announced_leg": last}
+            return self._lock_announced_level(
+                trade, position, quote, last, level, pips)
 
     def _parse_time(self, value: Any) -> datetime | None:
         if value is None:
@@ -1561,102 +1538,67 @@ class ExecutionEngine:
                      "trades; using the closest target distance")
         return candidates[0][2]
 
-    def _announcement_plan(self, trade: ManagedTrade) -> ExitPlan | None:
-        """Ladder geometry for an announced exit, from the trade's own targets.
+    def _lock_announced_level(self, trade: ManagedTrade,
+                              position: BrokerPosition, quote, leg_number: int,
+                              level: float, pips: float) -> dict:
+        """Lock the level the trader says printed, with a stop move.
 
-        The stored plan may be ``hold_to_final``, which has no closable first
-        leg. An announcement supplies the missing exit instruction, so the
-        trade is moved onto the earlier take-profit-in-thirds plan built from
-        exactly the same published geometry. No new policy is invented here.
+        The level is treated as a *best price the trade has seen*, never as a
+        stop. A stop parked on the announced target would be at the market the
+        instant the announcement lands, and the first tick back would close the
+        position - the eight-second failure of the first live trade, where a
+        stop moved onto the first target closed the trade at that target and
+        gave up the rest of the call.
+
+        Fed to the trailing stop instead, the level produces a stop a fixed
+        distance behind it, which is behind the market by construction. Nothing
+        moves when the level is not a new extreme, and nothing moves when the
+        stop it implies would sit in front of the current price: the attached
+        stop already protects the position and the next pass tries again.
         """
-        try:
-            return build_exit_plan(
-                side=trade.side, entry=trade.entry, stop=trade.stop,
-                targets=list(trade.targets), size=trade.size,
-                lot_step=trade.plan.lot_step, min_lot=trade.plan.min_lot,
-                policy=POLICY_LADDER)
-        except (LadderError, ValueError, TypeError):
-            return None
+        if trade.plan.policy != POLICY_TRAIL_PROFIT:
+            # A trade still on an older policy moves its stop when a target is
+            # *reached by the quote*, not when the channel announces it. The
+            # announcement is recorded and nothing is closed: at this account's
+            # size no partial close is executable anyway.
+            return {"executed": True, "trade_id": trade.trade_id,
+                    "matched_pips": pips, "announced_leg": leg_number,
+                    "locked_r": None,
+                    "reason": f"this trade runs the {trade.plan.policy} policy, "
+                              "which moves the stop by price rather than by "
+                              "announcement; the level was recorded only"}
 
-    def _legs_done_for_quantity(self, plan: ExitPlan, quantity: float) -> int:
-        """Map the broker's live quantity onto the announced ladder."""
-        if abs(quantity - plan.total_size) <= 1e-6:
-            return 0
-        for index, leg in enumerate(plan.legs):
-            if abs(quantity - leg.expected_remaining_after) <= 1e-6:
-                return index + 1
-        return -1
+        buy = trade.side == "buy"
+        best = trade.best_price
+        if best is not None:
+            ahead = (level > float(best)) if buy else (level < float(best))
+            if not ahead:
+                return {"executed": True, "trade_id": trade.trade_id,
+                        "matched_pips": pips, "announced_leg": leg_number,
+                        "locked_r": None,
+                        "reason": f"the announced level {level:g} is not beyond the "
+                                  f"best price already seen ({float(best):g}); the "
+                                  "attached stop stands"}
 
-    def _close_announced_leg(self, trade: ManagedTrade, leg: ExitLeg,
-                             position: BrokerPosition, quote, pips: float,
-                             message: MessageEnvelope) -> dict:
-        """Close one ladder step because the trader announced it."""
-        if leg.action != ACTION_CLOSE or leg.quantity <= 0:
-            return {"ok": False, "trade_id": trade.trade_id,
-                    "reason": f"the announced {leg.label} does not close a quantity"}
-
-        remaining = float(position.qty)
-        if remaining + 1e-9 < leg.quantity:
-            return self._stop_management(
-                trade,
-                f"the position holds {remaining:g} lots but the {leg.label} step "
-                f"expects to close {leg.quantity:g}; the ladder no longer matches "
-                "the broker")
-        if leg.quantity + 1e-9 < trade.plan.min_lot:
-            return self._stop_management(
-                trade,
-                f"closing {leg.quantity:g} lots at {leg.label} would be below the "
-                f"broker's minimum of {trade.plan.min_lot:g}")
-
-        try:
-            ok = self.broker.close_quantity(position_id=position.id, qty=leg.quantity)
-        except BrokerError as exc:
-            self._transition(trade, leg.label, "close_failed", str(exc))
-            self._save(trade)
-            return {"error": True, "trade_id": trade.trade_id, "detail": str(exc)}
-        if not ok:
-            self._transition(trade, leg.label, "close_failed",
-                             f"the broker refused to close {leg.quantity:g} lots")
-            self._save(trade)
-            return {"error": True, "trade_id": trade.trade_id}
-
-        after = self._position_for(trade.trade_id)
-        if after is POSITIONS_UNREADABLE:
-            self._transition(trade, leg.label, "close_unverified",
-                             "the positions could not be read after the announced close")
-            self._save(trade)
-            return {"error": True, "trade_id": trade.trade_id}
-        if after is not None and after.qty > remaining - leg.quantity + 1e-6:
-            self._transition(trade, leg.label, "close_unverified",
-                             f"the position still shows {after.qty:g} lots after "
-                             f"closing {leg.quantity:g}")
-            self._save(trade)
-            return {"error": True, "trade_id": trade.trade_id}
-
-        trade.legs_done = max(trade.legs_done, self._leg_index(trade, leg) + 1)
-        trade.state = STATE_PARTIAL if after is not None else STATE_CLOSED
-        self._transition(
-            trade, leg.label, "announcement_closed",
-            f"the trader announced {leg.label} at {pips:g} pips; closed "
-            f"{leg.quantity:g} lot(s). Message {message.message_id}.",
-            payload={"closed_qty": leg.quantity, "target": leg.target,
-                     "announced_pips": pips})
-        stop_result = self._apply_stop(trade, leg, after or position, quote, notify=False)
+        trade.best_price = float(level)
         self._save(trade)
+        outcome = self._trail_if_due(trade, position, quote, notify=False)
+        if outcome is None:
+            return {"executed": True, "trade_id": trade.trade_id,
+                    "matched_pips": pips, "announced_leg": leg_number,
+                    "locked_r": None,
+                    "reason": "the announced level does not justify a stop move "
+                              "yet; the attached stop stands"}
         self._notify(
-            trade.trade_id, f"exit:{leg.label}",
-            f"[EXIT COPIED] The trader announced {leg.label.upper()} at {pips:g} pips. "
-            f"Closed {leg.quantity:g} lot(s) of {trade.symbol} at {leg.target:g}; "
-            f"the remaining position is {'OPEN' if after is not None else 'closed'} "
-            f"and the broker-side stop is at {trade.current_stop:g} "
-            f"({self._risk_text(trade, trade.current_stop)} at risk).")
-        if after is None:
-            finished = self._finish(trade, reason="the announced exit closed the position")
-            return {"ok": True, "trade": ManagedTrade.from_row(
-                self.ledger.get_trade(trade.trade_id)) or trade,
-                "position": None, "closed": finished.get("closed")}
-        return {"ok": True, "trade": trade, "position": after,
-                "stop": stop_result}
+            trade.trade_id, f"exit:tp{leg_number}",
+            f"[EXIT LOCKED] The trader announced TP{leg_number} at {pips:g} pips. "
+            f"{trade.symbol} {trade.side.upper()} {trade.size:g} lot: the stop moved "
+            f"to {outcome['stop']:g}, locking {outcome['locked_r']:.2f}R. The "
+            f"position stays open to the final target "
+            f"{trade.plan.final_target:g}.")
+        return {"executed": True, "trade_id": trade.trade_id,
+                "matched_pips": pips, "announced_leg": leg_number,
+                "stop": outcome["stop"], "locked_r": outcome["locked_r"]}
 
     def _existing_order(self, trade_id: str, *, allow_cache: bool = True):
         """The broker's order for this trade, if it already has one.
@@ -2249,7 +2191,7 @@ class ExecutionEngine:
                 "closed_qty": closed_qty, **stop_result}
 
     def _trail_if_due(self, trade: ManagedTrade, position: BrokerPosition,
-                      quote) -> dict | None:
+                      quote, *, notify: bool = True) -> dict | None:
         """Ratchet the stop behind the best price, if the policy calls for it.
 
         Returns ``None`` when nothing moved, so the caller falls through to the
@@ -2345,9 +2287,11 @@ class ExecutionEngine:
 
         # One message per half-R of locked profit. The stop can move a dozen
         # times inside a single R, and narrating each one would train the
-        # operator to stop reading the alerts.
+        # operator to stop reading the alerts. ``notify`` is off when the
+        # caller sends its own message for the same move, so one event produces
+        # one notification rather than two descriptions of it.
         band = int(locked * 2)
-        if old_stop is None or abs(new_stop - old_stop) >= 0.5 * risk:
+        if notify and (old_stop is None or abs(new_stop - old_stop) >= 0.5 * risk):
             self._notify(
                 trade.trade_id, f"trail:{band}",
                 f"[STOP TRAILED] {trade.symbol} {trade.side.upper()} {trade.size:g} "
